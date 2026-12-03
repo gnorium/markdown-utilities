@@ -254,6 +254,29 @@ public struct MarkdownRenderer {
           continue
         }
 
+        if stringStartsWith(trimmed, ">") {
+          flushParagraph(&paragraph)
+          var quotedLines: [String] = []
+          while i < lines.count {
+            let qTrimmed = stringTrim(lines[i])
+            if stringStartsWith(qTrimmed, "> ") {
+              quotedLines.append(stringSubstring(qTrimmed, from: 2))
+              i += 1
+            } else if stringEquals(qTrimmed, ">") {
+              quotedLines.append("")
+              i += 1
+            } else if stringStartsWith(qTrimmed, ">") {
+              quotedLines.append(stringSubstring(qTrimmed, from: 1))
+              i += 1
+            } else {
+              break
+            }
+          }
+          let inner = renderClient(stringJoin(quotedLines, separator: "\n"))
+          html = stringJoin([html, "<blockquote>\n", inner, "\n</blockquote>\n"], separator: "")
+          continue
+        }
+
         if stringStartsWith(trimmed, "- ") || stringStartsWith(trimmed, "* ") {
           flushParagraph(&paragraph)
           html = stringJoin([html, "<ul>\n"], separator: "")
