@@ -63,16 +63,13 @@ public struct MarkdownRenderer {
       mutating func visitImage(_ image: Image) { text += image.plainText }
     }
 
+    private static let videoRegex = try! NSRegularExpression(pattern: #"@\[([^\]]+)\]\(([^)]+)\)"#)
+
     /// Converts @[caption](/path/to/video.mp4) to HTMLContent figure with video
     private static func preprocessVideos(_ markdown: String) -> String {
       // Pattern: @[Description | Attribution](/path/to/video.mp4)
-      let pattern = #"@\[([^\]]+)\]\(([^)]+)\)"#
-      guard let regex = try? NSRegularExpression(pattern: pattern) else {
-        return markdown
-      }
-
       var result = markdown
-      let matches = regex.matches(
+      let matches = videoRegex.matches(
         in: markdown, range: NSRange(markdown.startIndex..., in: markdown))
 
       // Process in reverse to maintain string indices
@@ -501,14 +498,14 @@ public struct MarkdownRenderer {
     var codeBlock: ((String, String) -> String)?
     private var skipPrefix: String?
 
+    private static let headingAnchorRegex = try! NSRegularExpression(pattern: #"\s*\{#([^}]+)\}\s*$"#)
+
     mutating func visitHeading(_ heading: Heading) {
       let level = min(heading.level + 1, 6)
       let text = heading.plainText
 
       // An id only where the text names one: `{#custom-id}`
-      let anchorPattern = #"\s*\{#([^}]+)\}\s*$"#
-      if let regex = try? NSRegularExpression(pattern: anchorPattern),
-        let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+      if let match = Self.headingAnchorRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
         let idRange = Range(match.range(at: 1), in: text),
         let fullRange = Range(match.range, in: text)
       {
