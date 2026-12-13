@@ -471,13 +471,14 @@ public struct MarkdownRenderer {
       // Track unclosed scans so adversarial inputs never degrade to O(n^2).
       var noCloseBracket = false
       var noCloseParen = false
+      var parenScanBudget = bytes.count * 2
       var nextCloseBracket = -1
       var unmatchedBackticksMask: UInt64 = 0
       var unmatchedLongBackticks = false
-      var noCloseStar1 = false
+      var noCloseStar1From = bytes.count
       var noCloseStar2 = false
       var noCloseStar3 = false
-      var noCloseUnder1 = false
+      var noCloseUnder1From = bytes.count
       var noCloseUnder2 = false
       var noCloseUnder3 = false
 
@@ -539,10 +540,17 @@ public struct MarkdownRenderer {
           } else if endLabel + 1 < bytes.count, bytes[endLabel + 1] == 40 {
             var endURL = endLabel + 2
             var depthParen = 1
+            var sawCloseParen = false
             while endURL < bytes.count {
+              parenScanBudget -= 1
+              if parenScanBudget <= 0 { break }
               if bytes[endURL] == 92 { endURL += 2; continue }
               if bytes[endURL] == 40 { depthParen += 1 }
-              if bytes[endURL] == 41 { depthParen -= 1; if depthParen == 0 { break } }
+              if bytes[endURL] == 41 {
+                sawCloseParen = true
+                depthParen -= 1
+                if depthParen == 0 { break }
+              }
               endURL += 1
             }
             if depthParen == 0 {
@@ -555,7 +563,7 @@ public struct MarkdownRenderer {
                 appendRaw("</a>")
                 i = endURL + 1; continue
               }
-            } else {
+            } else if !sawCloseParen || parenScanBudget <= 0 {
               noCloseParen = true
             }
           }
@@ -577,24 +585,31 @@ public struct MarkdownRenderer {
             }
             // No matching 3-delimiter close: handle `***bold** italic*` vs `***italic* bold**`
             // by opening with the single delimiter if a matching single closer sits past a double closer.
-            let skip1 = isStar ? noCloseStar1 : noCloseUnder1
+            let noClose1From = isStar ? noCloseStar1From : noCloseUnder1From
             let skip2 = isStar ? noCloseStar2 : noCloseUnder2
-            if !skip1 && !skip2 && flanking(i, 1).opens {
+            if !skip2 && flanking(i, 1).opens {
               if let close2 = findEmphasisClose(from: i + 3, byte: byte, length: 2) {
-                if let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1) {
-                  appendRaw("<em>")
-                  appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
-                  appendRaw("</em>")
-                  i = close1 + 1; continue
+                if close2 + 2 < noClose1From {
+                  if let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1) {
+                    appendRaw("<em>")
+                    appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
+                    appendRaw("</em>")
+                    i = close1 + 1; continue
+                  }
+                  if isStar {
+                    if close2 + 2 < noCloseStar1From { noCloseStar1From = close2 + 2 }
+                  } else {
+                    if close2 + 2 < noCloseUnder1From { noCloseUnder1From = close2 + 2 }
+                  }
                 }
-                if isStar { noCloseStar1 = true } else { noCloseUnder1 = true }
-              } else {
-                if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
               }
             }
           }
           let length = runLen >= 2 ? 2 : 1
-          let skip = length == 2 ? (isStar ? noCloseStar2 : noCloseUnder2) : (isStar ? noCloseStar1 : noCloseUnder1)
+          let skip =
+            length == 2
+            ? (isStar ? noCloseStar2 : noCloseUnder2)
+            : (i + length >= (isStar ? noCloseStar1From : noCloseUnder1From))
           if !skip && flanking(i, length).opens {
             if let closing = findEmphasisClose(from: i + length, byte: byte, length: length) {
               let tag = length == 2 ? "strong" : "em"
@@ -610,7 +625,11 @@ public struct MarkdownRenderer {
             if length == 2 {
               if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
             } else {
-              if isStar { noCloseStar1 = true } else { noCloseUnder1 = true }
+              if isStar {
+                if i + length < noCloseStar1From { noCloseStar1From = i + length }
+              } else {
+                if i + length < noCloseUnder1From { noCloseUnder1From = i + length }
+              }
             }
           }
           appendEscapedSlice(i, i + length); i += length; continue
@@ -714,7 +733,9 @@ public struct MarkdownRenderer {
       }
       let lower = destination.lowercased()
       if lower.hasPrefix("//") || lower.hasPrefix("/\\") || lower.hasPrefix("\\") { return false }
-      if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("#") { return true }
+      if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("#") || lower.hasPrefix("/") {
+        return true
+      }
       if allowMailto && lower.hasPrefix("mailto:") { return true }
       return !destination.contains(":")
     }
