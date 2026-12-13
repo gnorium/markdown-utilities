@@ -356,32 +356,132 @@ public struct MarkdownRenderer {
       func slice(_ start: Int, _ end: Int) -> String {
         String(decoding: bytes[start..<end], as: UTF8.self)
       }
-      func whitespace(_ byte: UInt8?) -> Bool {
-        guard let byte else { return true }
-        return byte == 32 || (byte >= 9 && byte <= 13)
+      func decodeScalarAt(_ pos: Int) -> UInt32? {
+        guard pos >= 0, pos < bytes.count else { return nil }
+        let b0 = bytes[pos]
+        if b0 < 0x80 { return UInt32(b0) }
+        if (b0 & 0xE0) == 0xC0, pos + 1 < bytes.count {
+          return (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[pos + 1] & 0x3F)
+        }
+        if (b0 & 0xF0) == 0xE0, pos + 2 < bytes.count {
+          return (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
+        }
+        if (b0 & 0xF8) == 0xF0, pos + 3 < bytes.count {
+          return (UInt32(b0 & 0x07) << 18) | (UInt32(bytes[pos + 1] & 0x3F) << 12)
+            | (UInt32(bytes[pos + 2] & 0x3F) << 6) | UInt32(bytes[pos + 3] & 0x3F)
+        }
+        return UInt32(b0)
       }
-      func punctuation(_ byte: UInt8?) -> Bool {
-        guard let byte else { return false }
-        return (byte >= 33 && byte <= 47) || (byte >= 58 && byte <= 64)
+      func decodeScalarBefore(_ pos: Int) -> UInt32? {
+        guard pos > 0 else { return nil }
+        var start = pos - 1
+        var steps = 0
+        while start > 0 && steps < 3 && (bytes[start] & 0xC0) == 0x80 {
+          start -= 1
+          steps += 1
+        }
+        return decodeScalarAt(start)
+      }
+      func isSpace(_ cp: UInt32?) -> Bool {
+        guard let cp else { return true }
+        return cp == 32 || (cp >= 9 && cp <= 13) || cp == 0x00A0 || cp == 0x1680
+          || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+      }
+      func isASCIIPunctuation(_ byte: UInt8) -> Bool {
+        (byte >= 33 && byte <= 47) || (byte >= 58 && byte <= 64)
           || (byte >= 91 && byte <= 96) || (byte >= 123 && byte <= 126)
       }
+      func isPunctuation(_ cp: UInt32?) -> Bool {
+        guard let cp else { return false }
+        if cp < 0x80 { return isASCIIPunctuation(UInt8(cp)) }
+        return (cp >= 0x00A1 && cp <= 0x00BF)
+          || (cp >= 0x2010 && cp <= 0x2027)
+          || (cp >= 0x2030 && cp <= 0x205E)
+          || (cp >= 0x3001 && cp <= 0x301F)
+          || (cp >= 0xFF01 && cp <= 0xFF0F)
+          || (cp >= 0xFF1A && cp <= 0xFF20)
+          || (cp >= 0xFF3B && cp <= 0xFF40)
+          || (cp >= 0xFF5B && cp <= 0xFF65)
+      }
       func flanking(_ start: Int, _ length: Int) -> (opens: Bool, closes: Bool) {
-        let before: UInt8? = start > 0 ? bytes[start - 1] : nil
-        let after: UInt8? = start + length < bytes.count ? bytes[start + length] : nil
-        let left = !whitespace(after) && (!punctuation(after) || whitespace(before) || punctuation(before))
-        let right = !whitespace(before) && (!punctuation(before) || whitespace(after) || punctuation(after))
+        let before = decodeScalarBefore(start)
+        let after = decodeScalarAt(start + length)
+        let left = !isSpace(after) && (!isPunctuation(after) || isSpace(before) || isPunctuation(before))
+        let right = !isSpace(before) && (!isPunctuation(before) || isSpace(after) || isPunctuation(after))
         if bytes[start] == 95 {
           // CommonMark underscores cannot open or close inside identifiers.
-          return (left && (!right || punctuation(before)), right && (!left || punctuation(after)))
+          return (left && (!right || isPunctuation(before)), right && (!left || isPunctuation(after)))
         }
         return (left, right)
       }
-      var chunks: [String] = []
+      func findEmphasisClose(from start: Int, byte: UInt8, length: Int) -> Int? {
+        var j = start
+        while j + length <= bytes.count {
+          if bytes[j] == 92 { j += 2; continue }
+          if bytes[j] == 96 {
+            // Skip complete multi-backtick code span so delimiters inside it stay literal.
+            var run = 1
+            while j + run < bytes.count, bytes[j + run] == 96 { run += 1 }
+            var k = j + run
+            var matched = false
+            while k < bytes.count {
+              if bytes[k] == 96 {
+                var closeRun = 1
+                while k + closeRun < bytes.count, bytes[k + closeRun] == 96 { closeRun += 1 }
+                if closeRun == run { j = k + closeRun; matched = true; break }
+                k += closeRun
+              } else { k += 1 }
+            }
+            if !matched { j += run }
+            continue
+          }
+          if bytes[j] == byte {
+            var ok = true
+            var offset = 1
+            while offset < length {
+              if bytes[j + offset] != byte { ok = false; break }
+              offset += 1
+            }
+            if ok && flanking(j, length).closes { return j }
+          }
+          j += 1
+        }
+        return nil
+      }
+
+      var out: [UInt8] = []
+      out.reserveCapacity(bytes.count + 32)
+      func appendRaw(_ s: String) { out.append(contentsOf: s.utf8) }
+      func appendEscapedSlice(_ start: Int, _ end: Int) {
+        var p = start
+        while p < end {
+          let b = bytes[p]
+          switch b {
+          case 38: out.append(contentsOf: [38, 97, 109, 112, 59])       // &amp;
+          case 60: out.append(contentsOf: [38, 108, 116, 59])           // &lt;
+          case 62: out.append(contentsOf: [38, 103, 116, 59])           // &gt;
+          case 34: out.append(contentsOf: [38, 113, 117, 111, 116, 59]) // &quot;
+          case 39: out.append(contentsOf: [38, 35, 51, 57, 59])         // &#39;
+          default: out.append(b)
+          }
+          p += 1
+        }
+      }
+
+      // Track unclosed scans so adversarial inputs never degrade to O(n^2).
+      var noCloseBracket = false
+      var noCloseStar1 = false
+      var noCloseStar2 = false
+      var noCloseStar3 = false
+      var noCloseUnder1 = false
+      var noCloseUnder2 = false
+      var noCloseUnder3 = false
+
       var i = 0
       while i < bytes.count {
         let byte = bytes[i]
-        if byte == 92, i + 1 < bytes.count, punctuation(bytes[i + 1]) {
-          chunks.append(escapeClientHTML(slice(i + 1, i + 2))); i += 2; continue
+        if byte == 92, i + 1 < bytes.count, isASCIIPunctuation(bytes[i + 1]) {
+          appendEscapedSlice(i + 1, i + 2); i += 2; continue
         }
         if byte == 96 {
           var length = 1
@@ -397,23 +497,25 @@ public struct MarkdownRenderer {
             } else { j += 1 }
           }
           if let closing {
-            chunks.append("<code>")
-            chunks.append(escapeClientHTML(slice(i + length, closing)))
-            chunks.append("</code>")
+            appendRaw("<code>")
+            appendEscapedSlice(i + length, closing)
+            appendRaw("</code>")
             i = closing + length; continue
           }
           // Unmatched backtick run: consume the whole run literally per CommonMark.
-          chunks.append(slice(i, i + length))
+          appendEscapedSlice(i, i + length)
           i += length; continue
         }
-        if byte == 91 { // [label](destination), with balanced destination parentheses.
+        if byte == 91 && !noCloseBracket { // [label](destination), with balanced destination parentheses.
           var endLabel = i + 1
           while endLabel < bytes.count {
             if bytes[endLabel] == 92 { endLabel += 2; continue }
             if bytes[endLabel] == 93 { break }
             endLabel += 1
           }
-          if endLabel + 1 < bytes.count, bytes[endLabel + 1] == 40 {
+          if endLabel >= bytes.count {
+            noCloseBracket = true
+          } else if endLabel + 1 < bytes.count, bytes[endLabel + 1] == 40 {
             var endURL = endLabel + 2
             var depthParen = 1
             while endURL < bytes.count {
@@ -425,64 +527,96 @@ public struct MarkdownRenderer {
             if depthParen == 0 {
               let destination = slice(endLabel + 2, endURL)
               if isSafeClientURL(destination) {
-                chunks.append("<a href=\"")
-                chunks.append(escapeClientAttr(destination))
-                chunks.append("\">")
-                chunks.append(renderInlines(slice(i + 1, endLabel), depth: depth + 1))
-                chunks.append("</a>")
+                appendRaw("<a href=\"")
+                appendRaw(escapeClientAttr(destination))
+                appendRaw("\">")
+                appendRaw(renderInlines(slice(i + 1, endLabel), depth: depth + 1))
+                appendRaw("</a>")
                 i = endURL + 1; continue
               }
             }
           }
         }
         if byte == 42 || byte == 95 {
-          let length = i + 1 < bytes.count && bytes[i + 1] == byte ? 2 : 1
-          if flanking(i, length).opens {
-            var j = i + length
-            var closing: Int? = nil
-            while j + length <= bytes.count {
-              // Inline code and escapes protect their literal delimiters.
-              if bytes[j] == 92 { j += 2; continue }
-              if bytes[j] == 96 {
-                var k = j + 1
-                while k < bytes.count, bytes[k] != 96 { k += 1 }
-                j = min(k + 1, bytes.count); continue
+          var runLen = 1
+          while i + runLen < bytes.count, bytes[i + runLen] == byte { runLen += 1 }
+          let isStar = byte == 42
+          if runLen >= 3 {
+            let skip3 = isStar ? noCloseStar3 : noCloseUnder3
+            if !skip3 && flanking(i, 3).opens {
+              if let closing = findEmphasisClose(from: i + 3, byte: byte, length: 3) {
+                appendRaw("<strong><em>")
+                appendRaw(renderInlines(slice(i + 3, closing), depth: depth + 1))
+                appendRaw("</em></strong>")
+                i = closing + 3; continue
               }
-              if bytes[j] == byte && (length == 1 || bytes[j + 1] == byte), flanking(j, length).closes {
-                closing = j; break
-              }
-              j += 1
+              if isStar { noCloseStar3 = true } else { noCloseUnder3 = true }
             }
-            if let closing {
-              let tag = length == 2 ? "strong" : "em"
-              chunks.append("<")
-              chunks.append(tag)
-              chunks.append(">")
-              chunks.append(renderInlines(slice(i + length, closing), depth: depth + 1))
-              chunks.append("</")
-              chunks.append(tag)
-              chunks.append(">")
-              i = closing + length; continue
+            // No matching 3-delimiter close: handle `***bold** italic*` vs `***italic* bold**`
+            // by opening with the single delimiter if a matching single closer sits past a double closer.
+            let skip1 = isStar ? noCloseStar1 : noCloseUnder1
+            let skip2 = isStar ? noCloseStar2 : noCloseUnder2
+            if !skip1 && flanking(i, 1).opens {
+              if let close2 = !skip2 ? findEmphasisClose(from: i + 3, byte: byte, length: 2) : nil,
+                let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1)
+              {
+                appendRaw("<em>")
+                appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
+                appendRaw("</em>")
+                i = close1 + 1; continue
+              }
             }
           }
-          chunks.append(escapeClientHTML(slice(i, i + length))); i += length; continue
+          let length = runLen >= 2 ? 2 : 1
+          let skip = length == 2 ? (isStar ? noCloseStar2 : noCloseUnder2) : (isStar ? noCloseStar1 : noCloseUnder1)
+          if !skip && flanking(i, length).opens {
+            if let closing = findEmphasisClose(from: i + length, byte: byte, length: length) {
+              let tag = length == 2 ? "strong" : "em"
+              appendRaw("<")
+              appendRaw(tag)
+              appendRaw(">")
+              appendRaw(renderInlines(slice(i + length, closing), depth: depth + 1))
+              appendRaw("</")
+              appendRaw(tag)
+              appendRaw(">")
+              i = closing + length; continue
+            }
+            if length == 2 {
+              if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
+            } else {
+              if isStar { noCloseStar1 = true } else { noCloseUnder1 = true }
+            }
+          }
+          appendEscapedSlice(i, i + length); i += length; continue
         }
-        // Copy complete UTF-8 sequences so multibyte text stays verbatim.
-        var length = 1
-        if byte >= 240 { length = 4 } else if byte >= 224 { length = 3 } else if byte >= 192 { length = 2 }
-        length = min(length, bytes.count - i)
-        chunks.append(escapeClientHTML(slice(i, i + length))); i += length
+        // Copy plain text runs in bulk without per-character String allocations.
+        let runStart = i
+        i += 1
+        while i < bytes.count {
+          let b = bytes[i]
+          if b == 92 || b == 96 || b == 91 || b == 42 || b == 95 { break }
+          i += 1
+        }
+        appendEscapedSlice(runStart, i)
       }
-      return stringJoin(chunks, separator: "")
+      return String(decoding: out, as: UTF8.self)
     }
 
     private static func escapeClientHTML(_ string: String) -> String {
-      var s = stringReplace(string, "&", "&amp;")
-      s = stringReplace(s, "<", "&lt;")
-      s = stringReplace(s, ">", "&gt;")
-      s = stringReplace(s, "\"", "&quot;")
-      s = stringReplace(s, "'", "&#39;")
-      return s
+      let bytes = Array(string.utf8)
+      var out: [UInt8] = []
+      out.reserveCapacity(bytes.count)
+      for b in bytes {
+        switch b {
+        case 38: out.append(contentsOf: [38, 97, 109, 112, 59])       // &amp;
+        case 60: out.append(contentsOf: [38, 108, 116, 59])           // &lt;
+        case 62: out.append(contentsOf: [38, 103, 116, 59])           // &gt;
+        case 34: out.append(contentsOf: [38, 113, 117, 111, 116, 59]) // &quot;
+        case 39: out.append(contentsOf: [38, 35, 51, 57, 59])         // &#39;
+        default: out.append(b)
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
     }
 
     private static func escapeClientAttr(_ string: String) -> String {
@@ -553,7 +687,7 @@ public struct MarkdownRenderer {
         return false
       }
       let lower = destination.lowercased()
-      if lower.hasPrefix("//") || lower.hasPrefix("/\\") || lower.hasPrefix("\\\\") { return false }
+      if lower.hasPrefix("//") || lower.hasPrefix("/\\") || lower.hasPrefix("\\") { return false }
       if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("#") { return true }
       if allowMailto && lower.hasPrefix("mailto:") { return true }
       return !destination.contains(":")
