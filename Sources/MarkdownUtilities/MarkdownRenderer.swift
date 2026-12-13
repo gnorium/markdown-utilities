@@ -470,6 +470,10 @@ public struct MarkdownRenderer {
 
       // Track unclosed scans so adversarial inputs never degrade to O(n^2).
       var noCloseBracket = false
+      var noCloseParen = false
+      var nextCloseBracket = -1
+      var unmatchedBackticksMask: UInt64 = 0
+      var unmatchedLongBackticks = false
       var noCloseStar1 = false
       var noCloseStar2 = false
       var noCloseStar3 = false
@@ -486,15 +490,21 @@ public struct MarkdownRenderer {
         if byte == 96 {
           var length = 1
           while i + length < bytes.count, bytes[i + length] == 96 { length += 1 }
-          var j = i + length
+          let alreadyUnmatched =
+            length <= 64
+            ? ((unmatchedBackticksMask & (UInt64(1) << UInt64(length - 1))) != 0)
+            : unmatchedLongBackticks
           var closing: Int? = nil
-          while j < bytes.count {
-            if bytes[j] == 96 {
-              var run = 1
-              while j + run < bytes.count, bytes[j + run] == 96 { run += 1 }
-              if run == length { closing = j; break }
-              j += run
-            } else { j += 1 }
+          if !alreadyUnmatched {
+            var j = i + length
+            while j < bytes.count {
+              if bytes[j] == 96 {
+                var run = 1
+                while j + run < bytes.count, bytes[j + run] == 96 { run += 1 }
+                if run == length { closing = j; break }
+                j += run
+              } else { j += 1 }
+            }
           }
           if let closing {
             appendRaw("<code>")
@@ -502,16 +512,27 @@ public struct MarkdownRenderer {
             appendRaw("</code>")
             i = closing + length; continue
           }
+          if length <= 64 {
+            unmatchedBackticksMask |= (UInt64(1) << UInt64(length - 1))
+          } else {
+            unmatchedLongBackticks = true
+          }
           // Unmatched backtick run: consume the whole run literally per CommonMark.
           appendEscapedSlice(i, i + length)
           i += length; continue
         }
-        if byte == 91 && !noCloseBracket { // [label](destination), with balanced destination parentheses.
-          var endLabel = i + 1
-          while endLabel < bytes.count {
-            if bytes[endLabel] == 92 { endLabel += 2; continue }
-            if bytes[endLabel] == 93 { break }
-            endLabel += 1
+        if byte == 91 && !noCloseBracket && !noCloseParen { // [label](destination), with balanced destination parentheses.
+          var endLabel: Int
+          if nextCloseBracket > i {
+            endLabel = nextCloseBracket
+          } else {
+            endLabel = i + 1
+            while endLabel < bytes.count {
+              if bytes[endLabel] == 92 { endLabel += 2; continue }
+              if bytes[endLabel] == 93 { break }
+              endLabel += 1
+            }
+            nextCloseBracket = endLabel
           }
           if endLabel >= bytes.count {
             noCloseBracket = true
@@ -534,6 +555,8 @@ public struct MarkdownRenderer {
                 appendRaw("</a>")
                 i = endURL + 1; continue
               }
+            } else {
+              noCloseParen = true
             }
           }
         }
@@ -556,14 +579,17 @@ public struct MarkdownRenderer {
             // by opening with the single delimiter if a matching single closer sits past a double closer.
             let skip1 = isStar ? noCloseStar1 : noCloseUnder1
             let skip2 = isStar ? noCloseStar2 : noCloseUnder2
-            if !skip1 && flanking(i, 1).opens {
-              if let close2 = !skip2 ? findEmphasisClose(from: i + 3, byte: byte, length: 2) : nil,
-                let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1)
-              {
-                appendRaw("<em>")
-                appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
-                appendRaw("</em>")
-                i = close1 + 1; continue
+            if !skip1 && !skip2 && flanking(i, 1).opens {
+              if let close2 = findEmphasisClose(from: i + 3, byte: byte, length: 2) {
+                if let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1) {
+                  appendRaw("<em>")
+                  appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
+                  appendRaw("</em>")
+                  i = close1 + 1; continue
+                }
+                if isStar { noCloseStar1 = true } else { noCloseUnder1 = true }
+              } else {
+                if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
               }
             }
           }
