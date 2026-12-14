@@ -414,6 +414,21 @@ public struct MarkdownRenderer {
         }
         return (left, right)
       }
+      // Track unclosed scans so adversarial inputs never degrade to O(n^2).
+      var unmatchedBackticksMask: UInt64 = 0
+      var unmatchedLongBackticks: Set<Int> = []
+      func isBacktickLengthUnmatched(_ length: Int) -> Bool {
+        length <= 64
+          ? ((unmatchedBackticksMask & (UInt64(1) << UInt64(length - 1))) != 0)
+          : unmatchedLongBackticks.contains(length)
+      }
+      func markBacktickLengthUnmatched(_ length: Int) {
+        if length <= 64 {
+          unmatchedBackticksMask |= (UInt64(1) << UInt64(length - 1))
+        } else {
+          unmatchedLongBackticks.insert(length)
+        }
+      }
       func findEmphasisClose(from start: Int, byte: UInt8, length: Int) -> Int? {
         var j = start
         while j + length <= bytes.count {
@@ -422,6 +437,10 @@ public struct MarkdownRenderer {
             // Skip complete multi-backtick code span so delimiters inside it stay literal.
             var run = 1
             while j + run < bytes.count, bytes[j + run] == 96 { run += 1 }
+            if isBacktickLengthUnmatched(run) {
+              j += run
+              continue
+            }
             var k = j + run
             var matched = false
             while k < bytes.count {
@@ -432,7 +451,10 @@ public struct MarkdownRenderer {
                 k += closeRun
               } else { k += 1 }
             }
-            if !matched { j += run }
+            if !matched {
+              markBacktickLengthUnmatched(run)
+              j += run
+            }
             continue
           }
           if bytes[j] == byte {
@@ -468,13 +490,11 @@ public struct MarkdownRenderer {
         }
       }
 
-      // Track unclosed scans so adversarial inputs never degrade to O(n^2).
+      // Track remaining unclosed scans so adversarial inputs never degrade to O(n^2).
       var noCloseBracket = false
       var noCloseParen = false
       var parenScanBudget = bytes.count * 2
       var nextCloseBracket = -1
-      var unmatchedBackticksMask: UInt64 = 0
-      var unmatchedLongBackticks = false
       var noCloseStar1From = bytes.count
       var noCloseStar2 = false
       var noCloseStar3 = false
@@ -491,12 +511,8 @@ public struct MarkdownRenderer {
         if byte == 96 {
           var length = 1
           while i + length < bytes.count, bytes[i + length] == 96 { length += 1 }
-          let alreadyUnmatched =
-            length <= 64
-            ? ((unmatchedBackticksMask & (UInt64(1) << UInt64(length - 1))) != 0)
-            : unmatchedLongBackticks
           var closing: Int? = nil
-          if !alreadyUnmatched {
+          if !isBacktickLengthUnmatched(length) {
             var j = i + length
             while j < bytes.count {
               if bytes[j] == 96 {
@@ -513,11 +529,7 @@ public struct MarkdownRenderer {
             appendRaw("</code>")
             i = closing + length; continue
           }
-          if length <= 64 {
-            unmatchedBackticksMask |= (UInt64(1) << UInt64(length - 1))
-          } else {
-            unmatchedLongBackticks = true
-          }
+          markBacktickLengthUnmatched(length)
           // Unmatched backtick run: consume the whole run literally per CommonMark.
           appendEscapedSlice(i, i + length)
           i += length; continue
