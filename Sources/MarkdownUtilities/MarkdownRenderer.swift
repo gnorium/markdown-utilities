@@ -240,6 +240,13 @@ public struct MarkdownRenderer {
           continue
         }
 
+        if let table = parseClientTable(lines: lines, start: i) {
+          flushParagraph(&paragraph)
+          chunks.append(table.html)
+          i = table.nextIndex
+          continue
+        }
+
         if stringStartsWith(trimmed, "- ") || stringStartsWith(trimmed, "* ") {
           flushParagraph(&paragraph)
           chunks.append("<ul>\n")
@@ -335,6 +342,157 @@ public struct MarkdownRenderer {
       }
       guard i > 0, i + 1 < utf8.count, utf8[i] == 46, utf8[i + 1] == 32 else { return nil }
       return stringSubstring(line, from: i + 2)
+    }
+
+    private static func splitClientTableRow(_ line: String) -> [String]? {
+      let bytes = Array(stringTrim(line).utf8)
+      guard !bytes.isEmpty else { return nil }
+      var start = 0
+      var end = bytes.count
+      var sawPipe = false
+      if bytes[0] == 124 {
+        sawPipe = true
+        start = 1
+      }
+      if end > start, bytes[end - 1] == 124 {
+        var backslashes = 0
+        var k = end - 2
+        while k >= start, bytes[k] == 92 {
+          backslashes += 1
+          k -= 1
+        }
+        if backslashes % 2 == 0 {
+          sawPipe = true
+          end -= 1
+        }
+      }
+      var cells: [String] = []
+      var cellStart = start
+      var i = start
+      var inCodeTickCount = 0
+      while i < end {
+        let b = bytes[i]
+        if b == 92, i + 1 < end {
+          i += 2
+          continue
+        }
+        if b == 96 {
+          var run = 1
+          while i + run < end, bytes[i + run] == 96 { run += 1 }
+          if inCodeTickCount == 0 {
+            inCodeTickCount = run
+          } else if inCodeTickCount == run {
+            inCodeTickCount = 0
+          }
+          i += run
+          continue
+        }
+        if b == 124, inCodeTickCount == 0 {
+          sawPipe = true
+          cells.append(stringTrim(String(decoding: bytes[cellStart..<i], as: UTF8.self)))
+          cellStart = i + 1
+        }
+        i += 1
+      }
+      guard sawPipe else { return nil }
+      cells.append(stringTrim(String(decoding: bytes[cellStart..<end], as: UTF8.self)))
+      return cells
+    }
+
+    private static func parseClientTableAlignments(_ line: String) -> [String]? {
+      guard let rawCells = splitClientTableRow(line), !rawCells.isEmpty else { return nil }
+      var alignments: [String] = []
+      alignments.reserveCapacity(rawCells.count)
+      for cell in rawCells {
+        let bytes = Array(cell.utf8)
+        guard !bytes.isEmpty else { return nil }
+        var start = 0
+        var end = bytes.count
+        var leftColon = false
+        var rightColon = false
+        if bytes[start] == 58 {
+          leftColon = true
+          start += 1
+        }
+        if end > start, bytes[end - 1] == 58 {
+          rightColon = true
+          end -= 1
+        }
+        guard end > start else { return nil }
+        var p = start
+        while p < end {
+          if bytes[p] != 45 { return nil }
+          p += 1
+        }
+        if leftColon && rightColon {
+          alignments.append("center")
+        } else if rightColon {
+          alignments.append("right")
+        } else if leftColon {
+          alignments.append("left")
+        } else {
+          alignments.append("")
+        }
+      }
+      return alignments
+    }
+
+    private static func clientTableCellAttr(_ alignment: String) -> String {
+      if stringEquals(alignment, "left") { return " style=\"text-align: left;\"" }
+      if stringEquals(alignment, "center") { return " style=\"text-align: center;\"" }
+      if stringEquals(alignment, "right") { return " style=\"text-align: right;\"" }
+      return ""
+    }
+
+    private static func parseClientTable(lines: [String], start: Int) -> (html: String, nextIndex: Int)? {
+      guard start + 1 < lines.count else { return nil }
+      let headerLine = lines[start]
+      let separatorLine = lines[start + 1]
+      guard stringContains(headerLine, "|"), stringContains(separatorLine, "|") else { return nil }
+      guard let headerCells = splitClientTableRow(headerLine),
+        let alignments = parseClientTableAlignments(separatorLine),
+        headerCells.count == alignments.count
+      else { return nil }
+      var parts: [String] = []
+      parts.append("<div class=\"markdown-table-scroll\"><table><thead><tr>")
+      var col = 0
+      while col < headerCells.count {
+        parts.append("<th")
+        parts.append(clientTableCellAttr(alignments[col]))
+        parts.append(">")
+        parts.append(renderInlines(headerCells[col], depth: 0))
+        parts.append("</th>")
+        col += 1
+      }
+      parts.append("</tr></thead>")
+      var i = start + 2
+      var wroteBody = false
+      while i < lines.count {
+        let rowTrimmed = stringTrim(lines[i])
+        if stringIsEmpty(rowTrimmed) || !stringContains(rowTrimmed, "|") { break }
+        if parseOpeningFence(rowTrimmed) != nil || parseHeading(rowTrimmed) != nil { break }
+        guard let rowCells = splitClientTableRow(rowTrimmed) else { break }
+        if !wroteBody {
+          parts.append("<tbody>")
+          wroteBody = true
+        }
+        parts.append("<tr>")
+        var c = 0
+        while c < headerCells.count {
+          let cellText = c < rowCells.count ? rowCells[c] : ""
+          parts.append("<td")
+          parts.append(clientTableCellAttr(alignments[c]))
+          parts.append(">")
+          parts.append(renderInlines(cellText, depth: 0))
+          parts.append("</td>")
+          c += 1
+        }
+        parts.append("</tr>")
+        i += 1
+      }
+      if wroteBody { parts.append("</tbody>") }
+      parts.append("</table></div>\n")
+      return (stringJoin(parts, separator: ""), i)
     }
 
     private static func isSafeClientURL(_ destination: String) -> Bool {
@@ -891,9 +1049,9 @@ public struct MarkdownRenderer {
     }
 
     mutating func visitTable(_ table: Table) {
-      html += "<table>"
+      html += "<div class=\"markdown-table-scroll\"><table>"
       descendInto(table)
-      html += "</table>"
+      html += "</table></div>\n"
     }
 
     mutating func visitTableHead(_ tableHead: Table.Head) {

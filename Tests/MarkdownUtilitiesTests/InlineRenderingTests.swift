@@ -32,4 +32,19 @@ final class InlineRenderingTests: XCTestCase {
     XCTAssertFalse(html.contains("href=\"javascript:"))
   }
 
+  func testTableRendersScrollWrapperAndAlignments() {
+    let md = """
+      | # | Title | Count |
+      | --- | :--- | ---: |
+      | 1 | `foo` | 42 |
+      """
+    let html = MarkdownRenderer.render(md)
+    XCTAssertTrue(html.contains("<div class=\"markdown-table-scroll\"><table>"))
+    XCTAssertTrue(html.contains("<thead>"))
+    XCTAssertTrue(html.contains("<tbody>"))
+    XCTAssertTrue(html.contains("style=\"text-align: right;\""))
+    XCTAssertTrue(html.contains("<code>foo</code>"))
+    XCTAssertTrue(html.contains("</table></div>"))
+  }
+
 }
