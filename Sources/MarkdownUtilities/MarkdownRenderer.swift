@@ -82,8 +82,8 @@ public struct MarkdownRenderer {
   #if SERVER
     /// Markdown as the text it reads (user, 2026-10-11): what its syntax
     /// says, not the syntax—emphasis, list and heading marks gone, a link
-    /// its text, code its code, an image its description—its white space
-    /// collapsed to single spaces on one line.
+    /// its text, code its code, raw HTML its literal text, an image its
+    /// description—its white space collapsed to single spaces on one line.
     public static func plainText(_ markdown: String) -> String {
       var reader = PlainTextReader()
       reader.visit(Document(parsing: markdown))
@@ -103,8 +103,12 @@ public struct MarkdownRenderer {
       mutating func visitCodeBlock(_ code: CodeBlock) { text += " " + code.code + " " }
       mutating func visitSoftBreak(_ softBreak: SoftBreak) { text += " " }
       mutating func visitLineBreak(_ lineBreak: LineBreak) { text += " " }
-      mutating func visitInlineHTML(_ html: InlineHTML) {}
-      mutating func visitHTMLBlock(_ html: HTMLBlock) {}
+      mutating func visitInlineHTML(_ html: InlineHTML) { text += html.rawHTML }
+      mutating func visitHTMLBlock(_ html: HTMLBlock) {
+        if !text.isEmpty { text += " " }
+        text += html.rawHTML
+        text += " "
+      }
       mutating func visitImage(_ image: Image) { text += image.plainText }
     }
   #endif
