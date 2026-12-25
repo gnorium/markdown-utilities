@@ -116,10 +116,27 @@ public struct MarkdownRenderer {
 
 extension MarkdownRenderer {
   private static let maxClientDepth = 16
+  static let maxClientTableCells = 50_000
+  static let maxClientTableBytes = 2 * 1024 * 1024
 
   /// Lightweight CommonMark subset for Embedded / WASM (no swift-markdown).
   /// Streaming-safe: an unclosed `` ``` `` or `~~~` fence is rendered as an open code block.
   static func renderClient(_ markdown: String, depth: Int = 0) -> String {
+    var remainingTableCells = maxClientTableCells
+    var remainingTableBytes = maxClientTableBytes
+    return renderClient(
+      markdown,
+      depth: depth,
+      remainingTableCells: &remainingTableCells,
+      remainingTableBytes: &remainingTableBytes)
+  }
+
+  private static func renderClient(
+    _ markdown: String,
+    depth: Int,
+    remainingTableCells: inout Int,
+    remainingTableBytes: inout Int
+  ) -> String {
     let normalized = stringReplace(stringReplace(markdown, "\r\n", "\n"), "\r", "\n")
     let lines = stringSplit(normalized, separator: "\n")
     var chunks: [String] = []
@@ -220,14 +237,23 @@ extension MarkdownRenderer {
           quotedLines.append(stripped)
           i += 1
         }
-        let inner = renderClient(stringJoin(quotedLines, separator: "\n"), depth: depth + 1)
+        let inner = renderClient(
+          stringJoin(quotedLines, separator: "\n"),
+          depth: depth + 1,
+          remainingTableCells: &remainingTableCells,
+          remainingTableBytes: &remainingTableBytes)
         chunks.append("<blockquote>\n")
         chunks.append(inner)
         chunks.append("\n</blockquote>\n")
         continue
       }
 
-      if let table = parseClientTable(lines: lines, start: i) {
+      if let table = parseClientTable(
+        lines: lines,
+        start: i,
+        remainingTableCells: &remainingTableCells,
+        remainingTableBytes: &remainingTableBytes)
+      {
         flushParagraph(&paragraph)
         chunks.append(table.html)
         i = table.nextIndex
@@ -457,13 +483,20 @@ extension MarkdownRenderer {
     var i = 0
     var number = 0
     while i < utf8.count, utf8[i] >= 48, utf8[i] <= 57 {
+      guard i < 9 else { return nil }
       number = number * 10 + Int(utf8[i] - 48)
       i += 1
-      if i > 9 { return nil }
     }
     guard i > 0, i + 1 < utf8.count, utf8[i] == 46, utf8[i + 1] == 32 else { return nil }
     return (number, stringSubstring(line, from: i + 2))
   }
+
+    private enum ClientTableAlignment {
+      case none
+      case left
+      case center
+      case right
+    }
 
     private static func splitClientTableRow(_ line: String) -> [String]? {
       let bytes = Array(stringTrim(line).utf8)
@@ -487,10 +520,23 @@ extension MarkdownRenderer {
           end -= 1
         }
       }
+      var unmatchedBackticksMask: UInt64 = 0
+      var unmatchedLongBackticks: Set<Int> = []
+      func isBacktickLengthUnmatched(_ length: Int) -> Bool {
+        length <= 64
+          ? ((unmatchedBackticksMask & (UInt64(1) << UInt64(length - 1))) != 0)
+          : unmatchedLongBackticks.contains(length)
+      }
+      func markBacktickLengthUnmatched(_ length: Int) {
+        if length <= 64 {
+          unmatchedBackticksMask |= (UInt64(1) << UInt64(length - 1))
+        } else {
+          unmatchedLongBackticks.insert(length)
+        }
+      }
       var cells: [String] = []
       var cellStart = start
       var i = start
-      var inCodeTickCount = 0
       while i < end {
         let b = bytes[i]
         if b == 92, i + 1 < end {
@@ -500,15 +546,32 @@ extension MarkdownRenderer {
         if b == 96 {
           var run = 1
           while i + run < end, bytes[i + run] == 96 { run += 1 }
-          if inCodeTickCount == 0 {
-            inCodeTickCount = run
-          } else if inCodeTickCount == run {
-            inCodeTickCount = 0
+          var closing: Int? = nil
+          if !isBacktickLengthUnmatched(run) {
+            var j = i + run
+            while j < end {
+              if bytes[j] == 96 {
+                var closeRun = 1
+                while j + closeRun < end, bytes[j + closeRun] == 96 { closeRun += 1 }
+                if closeRun == run {
+                  closing = j
+                  break
+                }
+                j += closeRun
+              } else {
+                j += 1
+              }
+            }
           }
-          i += run
+          if let closing {
+            i = closing + run
+          } else {
+            markBacktickLengthUnmatched(run)
+            i += run
+          }
           continue
         }
-        if b == 124, inCodeTickCount == 0 {
+        if b == 124 {
           sawPipe = true
           cells.append(stringTrim(String(decoding: bytes[cellStart..<i], as: UTF8.self)))
           cellStart = i + 1
@@ -520,9 +583,9 @@ extension MarkdownRenderer {
       return cells
     }
 
-    private static func parseClientTableAlignments(_ line: String) -> [String]? {
+    private static func parseClientTableAlignments(_ line: String) -> [ClientTableAlignment]? {
       guard let rawCells = splitClientTableRow(line), !rawCells.isEmpty else { return nil }
-      var alignments: [String] = []
+      var alignments: [ClientTableAlignment] = []
       alignments.reserveCapacity(rawCells.count)
       for cell in rawCells {
         let bytes = Array(cell.utf8)
@@ -546,27 +609,27 @@ extension MarkdownRenderer {
           p += 1
         }
         if leftColon && rightColon {
-          alignments.append("center")
+          alignments.append(.center)
         } else if rightColon {
-          alignments.append("right")
+          alignments.append(.right)
         } else if leftColon {
-          alignments.append("left")
+          alignments.append(.left)
         } else {
-          alignments.append("")
+          alignments.append(.none)
         }
       }
       return alignments
     }
 
-    private static func clientTableCellAttr(_ alignment: String) -> String {
-      if stringEquals(alignment, "left") { return " style=\"text-align: left;\"" }
-      if stringEquals(alignment, "center") { return " style=\"text-align: center;\"" }
-      if stringEquals(alignment, "right") { return " style=\"text-align: right;\"" }
-      return ""
-    }
-
-    private static func parseClientTable(lines: [String], start: Int) -> (html: String, nextIndex: Int)? {
-      guard start + 1 < lines.count else { return nil }
+    private static func parseClientTable(
+      lines: [String],
+      start: Int,
+      remainingTableCells: inout Int,
+      remainingTableBytes: inout Int
+    ) -> (html: String, nextIndex: Int)? {
+      guard remainingTableCells > 0, remainingTableBytes > 0, start + 1 < lines.count else {
+        return nil
+      }
       let headerLine = lines[start]
       let separatorLine = lines[start + 1]
       guard stringContains(headerLine, "|"), stringContains(separatorLine, "|") else { return nil }
@@ -574,18 +637,56 @@ extension MarkdownRenderer {
         let alignments = parseClientTableAlignments(separatorLine),
         headerCells.count == alignments.count
       else { return nil }
-      var parts: [String] = []
-      parts.append("<div class=\"markdown-table-scroll\"><table><thead><tr>")
+
+      let columnCount = headerCells.count
+      guard columnCount > 0 else { return nil }
+      if columnCount > remainingTableCells {
+        remainingTableCells = 0
+        return nil
+      }
+
+      var localRemainingCells = remainingTableCells - columnCount
+      let byteBudget = remainingTableBytes
+      var out: [UInt8] = []
+      out.reserveCapacity(min(byteBudget, min(65_536, columnCount * 32 + 96)))
+
+      func appendChecked(_ s: String) -> Bool {
+        let n = s.utf8.count
+        guard n <= byteBudget - out.count else { return false }
+        out.append(contentsOf: s.utf8)
+        return true
+      }
+
+      func appendAlignmentAttr(_ alignment: ClientTableAlignment) -> Bool {
+        switch alignment {
+        case .none: return true
+        case .left: return appendChecked(" style=\"text-align: left;\"")
+        case .center: return appendChecked(" style=\"text-align: center;\"")
+        case .right: return appendChecked(" style=\"text-align: right;\"")
+        }
+      }
+
+      guard appendChecked("<div class=\"markdown-table-scroll\"><table><thead><tr>") else {
+        remainingTableBytes = 0
+        return nil
+      }
       var col = 0
-      while col < headerCells.count {
-        parts.append("<th")
-        parts.append(clientTableCellAttr(alignments[col]))
-        parts.append(">")
-        parts.append(renderInlines(headerCells[col], depth: 0))
-        parts.append("</th>")
+      while col < columnCount {
+        guard appendChecked("<th"),
+          appendAlignmentAttr(alignments[col]),
+          appendChecked(">"),
+          appendChecked(stringIsEmpty(headerCells[col]) ? "" : renderInlines(headerCells[col], depth: 0)),
+          appendChecked("</th>")
+        else {
+          remainingTableBytes = 0
+          return nil
+        }
         col += 1
       }
-      parts.append("</tr></thead>")
+      guard appendChecked("</tr></thead>") else {
+        remainingTableBytes = 0
+        return nil
+      }
       var i = start + 2
       var wroteBody = false
       while i < lines.count {
@@ -594,27 +695,78 @@ extension MarkdownRenderer {
         if let _ = parseOpeningFence(lines[i]) { break }
         if let _ = parseHeading(rowTrimmed) { break }
         guard let rowCells = splitClientTableRow(rowTrimmed) else { break }
+        if columnCount > localRemainingCells {
+          remainingTableCells = 0
+          return nil
+        }
+        localRemainingCells -= columnCount
         if !wroteBody {
-          parts.append("<tbody>")
+          guard appendChecked("<tbody>") else {
+            remainingTableBytes = 0
+            return nil
+          }
           wroteBody = true
         }
-        parts.append("<tr>")
+        guard appendChecked("<tr>") else {
+          remainingTableBytes = 0
+          return nil
+        }
         var c = 0
-        while c < headerCells.count {
+        while c < columnCount {
           let cellText = c < rowCells.count ? rowCells[c] : ""
-          parts.append("<td")
-          parts.append(clientTableCellAttr(alignments[c]))
-          parts.append(">")
-          parts.append(renderInlines(cellText, depth: 0))
-          parts.append("</td>")
+          guard appendChecked("<td"),
+            appendAlignmentAttr(alignments[c]),
+            appendChecked(">"),
+            appendChecked(stringIsEmpty(cellText) ? "" : renderInlines(cellText, depth: 0)),
+            appendChecked("</td>")
+          else {
+            remainingTableBytes = 0
+            return nil
+          }
           c += 1
         }
-        parts.append("</tr>")
+        guard appendChecked("</tr>") else {
+          remainingTableBytes = 0
+          return nil
+        }
         i += 1
       }
-      if wroteBody { parts.append("</tbody>") }
-      parts.append("</table></div>\n")
-      return (stringJoin(parts, separator: ""), i)
+      if wroteBody {
+        guard appendChecked("</tbody>") else {
+          remainingTableBytes = 0
+          return nil
+        }
+      }
+      guard appendChecked("</table></div>\n") else {
+        remainingTableBytes = 0
+        return nil
+      }
+      remainingTableCells = localRemainingCells
+      remainingTableBytes -= out.count
+      return (String(decoding: out, as: UTF8.self), i)
+    }
+
+    private static func isASCIIPunctuation(_ byte: UInt8) -> Bool {
+      (byte >= 33 && byte <= 47) || (byte >= 58 && byte <= 64)
+        || (byte >= 91 && byte <= 96) || (byte >= 123 && byte <= 126)
+    }
+
+    private static func unescapeMarkdownDestination(_ bytes: ArraySlice<UInt8>) -> String {
+      var out: [UInt8] = []
+      out.reserveCapacity(bytes.count)
+      var idx = bytes.startIndex
+      let end = bytes.endIndex
+      while idx < end {
+        let b = bytes[idx]
+        if b == 92 /* '\' */, idx + 1 < end, isASCIIPunctuation(bytes[idx + 1]) {
+          out.append(bytes[idx + 1])
+          idx += 2
+        } else {
+          out.append(b)
+          idx += 1
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
     }
 
     private static func renderInlines(_ text: String, depth: Int = 0) -> String {
@@ -653,10 +805,6 @@ extension MarkdownRenderer {
         guard let cp else { return true }
         return cp == 32 || (cp >= 9 && cp <= 13) || cp == 0x00A0 || cp == 0x1680
           || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
-      }
-      func isASCIIPunctuation(_ byte: UInt8) -> Bool {
-        (byte >= 33 && byte <= 47) || (byte >= 58 && byte <= 64)
-          || (byte >= 91 && byte <= 96) || (byte >= 123 && byte <= 126)
       }
       func isPunctuation(_ cp: UInt32?) -> Bool {
         guard let cp else { return false }
@@ -812,7 +960,10 @@ extension MarkdownRenderer {
           } else {
             endLabel = i + 1
             while endLabel < bytes.count {
-              if bytes[endLabel] == 92 { endLabel += 2; continue }
+              if bytes[endLabel] == 92, endLabel + 1 < bytes.count, isASCIIPunctuation(bytes[endLabel + 1]) {
+                endLabel += 2
+                continue
+              }
               if bytes[endLabel] == 93 { break }
               endLabel += 1
             }
@@ -827,7 +978,10 @@ extension MarkdownRenderer {
             while endURL < bytes.count {
               parenScanBudget -= 1
               if parenScanBudget <= 0 { break }
-              if bytes[endURL] == 92 { endURL += 2; continue }
+              if bytes[endURL] == 92, endURL + 1 < bytes.count, isASCIIPunctuation(bytes[endURL + 1]) {
+                endURL += 2
+                continue
+              }
               if bytes[endURL] == 40 { depthParen += 1 }
               if bytes[endURL] == 41 {
                 sawCloseParen = true
@@ -837,10 +991,10 @@ extension MarkdownRenderer {
               endURL += 1
             }
             if depthParen == 0 {
-              let destination = slice(endLabel + 2, endURL)
-              if isSafeDestination(destination, allowMailto: true) {
+              let decodedDestination = unescapeMarkdownDestination(bytes[(endLabel + 2)..<endURL])
+              if isSafeDestination(decodedDestination, allowMailto: true) {
                 appendRaw("<a href=\"")
-                appendRaw(escapeClientAttr(destination))
+                appendRaw(escapeClientAttr(decodedDestination))
                 appendRaw("\">")
                 appendRaw(renderInlines(slice(i + 1, endLabel), depth: depth + 1))
                 appendRaw("</a>")
@@ -1031,6 +1185,11 @@ extension MarkdownRenderer {
     }
 
     mutating func visitParagraph(_ paragraph: Paragraph) {
+      let children = Array(paragraph.children)
+      if children.count == 1, let image = children[0] as? Image {
+        renderFigure(image)
+        return
+      }
       html += "<p>"
       descendInto(paragraph)
       html += "</p>\n"
@@ -1069,7 +1228,7 @@ extension MarkdownRenderer {
       if safe { html += "</a>" }
     }
 
-    mutating func visitImage(_ image: Image) {
+    private mutating func renderFigure(_ image: Image) {
       let source = image.source ?? ""
       // Parse alt text as "Description | Attribution"
       let altText = image.plainText
@@ -1100,6 +1259,13 @@ extension MarkdownRenderer {
         html += "</figcaption>"
       }
       html += "</figure>\n"
+    }
+
+    mutating func visitImage(_ image: Image) {
+      let source = image.source ?? ""
+      guard isSafeURL(source, allowMailto: false) else { return }
+      let altText = image.plainText
+      html += "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(altText))\" />"
     }
 
     mutating func visitCodeBlock(_ codeBlock: CodeBlock) {
