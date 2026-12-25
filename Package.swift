@@ -5,7 +5,11 @@ import PackageDescription
 let package = Package(
   name: "MarkdownUtilities",
   platforms: [
-    .macOS(.v14)
+    .macOS(.v14),
+    .iOS(.v17),
+    .watchOS(.v10),
+    .tvOS(.v17),
+    .visionOS(.v1),
   ],
   products: [
     .library(
@@ -23,13 +27,19 @@ let package = Package(
       dependencies: [
         .product(
           name: "Markdown", package: "swift-markdown",
-          condition: .when(platforms: [.macOS, .linux, .windows, .iOS, .tvOS, .watchOS, .visionOS])),
+          condition: .when(
+            platforms: [.macOS, .linux, .windows, .iOS, .tvOS, .watchOS, .visionOS, .macCatalyst]
+          )),
         .product(name: "EmbeddedSwiftUtilities", package: "embedded-swift-utilities"),
       ],
       swiftSettings: [
         .enableExperimentalFeature("Embedded", .when(platforms: [.wasi])),
         .define("CLIENT", .when(platforms: [.wasi])),
-        .define("SERVER", .when(platforms: [.macOS, .linux, .windows])),
+        .define(
+          "SERVER",
+          .when(
+            platforms: [.macOS, .linux, .windows, .iOS, .tvOS, .watchOS, .visionOS, .macCatalyst]
+          )),
       ]
     ),
     .testTarget(name: "MarkdownUtilitiesTests", dependencies: ["MarkdownUtilities"])

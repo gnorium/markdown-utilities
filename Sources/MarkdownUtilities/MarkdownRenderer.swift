@@ -1,9 +1,7 @@
+import EmbeddedSwiftUtilities
 #if SERVER
   import Foundation
   import Markdown
-#endif
-#if CLIENT
-  import EmbeddedSwiftUtilities
 #endif
 
 public struct MarkdownRenderer {
@@ -23,15 +21,62 @@ public struct MarkdownRenderer {
     #if CLIENT
       return renderClient(markdown)
     #elseif SERVER
-      let processedMarkdown = preserveHardLineBreaks(markdown)
-      let document = Document(parsing: processedMarkdown)
+      let normalized = markdown
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+      let document = Document(parsing: normalized)
       var visitor = HTMLVisitor()
       visitor.codeBlock = codeBlock
       visitor.visit(document)
       return visitor.html.trimmingCharacters(in: .whitespacesAndNewlines)
     #else
-      return markdown
+      #error("MarkdownRenderer requires either CLIENT or SERVER to be defined")
     #endif
+  }
+
+  /// Shared URL destination allowlist enforced identically on SERVER and CLIENT.
+  /// Permits `https://`, `http://`, optional `mailto:`, fragment `#...`,
+  /// root-relative `/...`, and relative paths whose first path segment contains
+  /// no scheme colon (`:`), while rejecting control/whitespace bytes,
+  /// protocol-relative `//`, `/\`, and leading `\`. Pure UTF-8 byte arithmetic
+  /// (Embedded Swift / WASM safe).
+  static func isSafeDestination(_ destination: String, allowMailto: Bool) -> Bool {
+    let bytes = Array(destination.utf8)
+    guard !bytes.isEmpty else { return false }
+    for b in bytes where b <= 32 || b == 127 { return false }
+    if bytes[0] == 92 /* '\' */ { return false }
+    if bytes[0] == 47 /* '/' */ {
+      if bytes.count >= 2 && (bytes[1] == 47 /* '/' */ || bytes[1] == 92 /* '\' */) {
+        return false
+      }
+      return true
+    }
+    if bytes[0] == 35 /* '#' */ { return true }
+    var hasSchemeColon = false
+    for b in bytes {
+      if b == 58 /* ':' */ {
+        hasSchemeColon = true
+        break
+      }
+      if b == 47 /* '/' */ || b == 63 /* '?' */ || b == 35 /* '#' */ {
+        break
+      }
+    }
+    if !hasSchemeColon { return true }
+
+    func hasASCIIPrefix(_ prefix: [UInt8]) -> Bool {
+      guard bytes.count >= prefix.count else { return false }
+      for i in 0..<prefix.count {
+        var b = bytes[i]
+        if b >= 65 && b <= 90 { b += 32 }
+        if b != prefix[i] { return false }
+      }
+      return true
+    }
+    if hasASCIIPrefix([104, 116, 116, 112, 115, 58, 47, 47]) { return true }  // https://
+    if hasASCIIPrefix([104, 116, 116, 112, 58, 47, 47]) { return true }       // http://
+    if allowMailto && hasASCIIPrefix([109, 97, 105, 108, 116, 111, 58]) { return true }  // mailto:
+    return false
   }
 
   #if SERVER
@@ -62,287 +107,359 @@ public struct MarkdownRenderer {
       mutating func visitHTMLBlock(_ html: HTMLBlock) {}
       mutating func visitImage(_ image: Image) { text += image.plainText }
     }
-
-    /// Proof/Sight transcripts are plain line-oriented text. CommonMark soft breaks
-    /// can collapse to spaces in some paths—force hard breaks outside fences.
-    private static func preserveHardLineBreaks(_ markdown: String) -> String {
-      let normalized = markdown
-        .replacingOccurrences(of: "\r\n", with: "\n")
-        .replacingOccurrences(of: "\r", with: "\n")
-      var out = ""
-      var fenceChar: Character?
-      var fenceLength = 0
-      for line in normalized.components(separatedBy: "\n") {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if let openChar = fenceChar {
-          let run = trimmed.prefix { $0 == openChar }.count
-          if run >= fenceLength && trimmed.dropFirst(run).allSatisfy(\.isWhitespace) {
-            fenceChar = nil
-            fenceLength = 0
-          }
-          out += line + "\n"
-          continue
-        }
-        if let first = trimmed.first, first == "`" || first == "~" {
-          let run = trimmed.prefix { $0 == first }.count
-          if run >= 3 && (first == "~" || !trimmed.dropFirst(run).contains("`")) {
-            fenceChar = first
-            fenceLength = run
-            out += line + "\n"
-            continue
-          }
-        }
-        if trimmed.isEmpty {
-          out += line + "\n"
-        } else if isMarkdownListItem(trimmed) {
-          // Hard-breaks glue the next line into the same paragraph and
-          // prevent `1.` / `-` lists from interrupting.
-          out += line + "\n"
-        } else {
-          out += line + "  \n"
-        }
-      }
-      return out
-    }
-
-    /// `1. item` / `- item` / `* item` / `+ item`
-    private static func isMarkdownListItem(_ trimmed: String) -> Bool {
-      if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-        return true
-      }
-      var digits = 0
-      var i = trimmed.startIndex
-      while i < trimmed.endIndex, trimmed[i].isNumber {
-        digits += 1
-        if digits > 9 { return false }
-        i = trimmed.index(after: i)
-      }
-      guard digits > 0, i < trimmed.endIndex, trimmed[i] == "." else { return false }
-      let afterDot = trimmed.index(after: i)
-      return afterDot < trimmed.endIndex && trimmed[afterDot] == " "
-    }
   #endif
 }
 
-#if CLIENT
-  extension MarkdownRenderer {
-    private static let maxClientDepth = 16
+extension MarkdownRenderer {
+  private static let maxClientDepth = 16
 
-    /// Lightweight CommonMark subset for Embedded / WASM (no swift-markdown).
-    /// Streaming-safe: an unclosed `` ``` `` or `~~~` fence is rendered as an open code block.
-    private static func renderClient(_ markdown: String, depth: Int = 0) -> String {
-      let normalized = stringReplace(stringReplace(markdown, "\r\n", "\n"), "\r", "\n")
-      let lines = stringSplit(normalized, separator: "\n")
-      var chunks: [String] = []
-      var i = 0
-      var inFence = false
-      var fenceByte: UInt8 = 0
-      var fenceLength = 0
-      var fenceLang = ""
-      var fenceBody: [String] = []
+  /// Lightweight CommonMark subset for Embedded / WASM (no swift-markdown).
+  /// Streaming-safe: an unclosed `` ``` `` or `~~~` fence is rendered as an open code block.
+  static func renderClient(_ markdown: String, depth: Int = 0) -> String {
+    let normalized = stringReplace(stringReplace(markdown, "\r\n", "\n"), "\r", "\n")
+    let lines = stringSplit(normalized, separator: "\n")
+    var chunks: [String] = []
+    var i = 0
+    var inFence = false
+    var fenceByte: UInt8 = 0
+    var fenceLength = 0
+    var fenceIndent = 0
+    var fenceLang = ""
+    var fenceBody: [String] = []
 
-      func flushParagraph(_ buf: inout [String]) {
-        guard !buf.isEmpty else { return }
-        chunks.append("<p>")
-        for (idx, line) in buf.enumerated() {
-          if idx > 0 { chunks.append("<br>\n") }
-          chunks.append(renderInlines(line, depth: 0))
+    func flushParagraph(_ buf: inout [String]) {
+      guard !buf.isEmpty else { return }
+      chunks.append("<p>")
+      for (idx, line) in buf.enumerated() {
+        if idx > 0 { chunks.append("<br>\n") }
+        chunks.append(renderInlines(line, depth: 0))
+      }
+      chunks.append("</p>\n")
+      buf = []
+    }
+
+    func flushFence() {
+      let code = stringJoin(fenceBody, separator: "\n")
+      let lang = stringIsEmpty(fenceLang) ? "plaintext" : fenceLang
+      chunks.append("<pre><code class=\"language-")
+      chunks.append(escapeClientAttr(lang))
+      chunks.append("\">")
+      chunks.append(escapeClientHTML(code))
+      chunks.append("</code></pre>\n")
+      inFence = false
+      fenceByte = 0
+      fenceLength = 0
+      fenceIndent = 0
+      fenceLang = ""
+      fenceBody = []
+    }
+
+    var paragraph: [String] = []
+
+    while i < lines.count {
+      let line = lines[i]
+      let trimmed = stringTrim(line)
+
+      if inFence {
+        if isClosingFence(line, byte: fenceByte, minLength: fenceLength) {
+          flushFence()
+        } else {
+          fenceBody.append(stripLeadingSpaces(line, upTo: fenceIndent))
         }
-        chunks.append("</p>\n")
-        buf = []
+        i += 1
+        continue
       }
 
-      func flushFence() {
-        let code = stringJoin(fenceBody, separator: "\n")
-        let lang = stringIsEmpty(fenceLang) ? "plaintext" : fenceLang
-        chunks.append("<pre><code class=\"language-")
-        chunks.append(escapeClientAttr(lang))
-        chunks.append("\">")
-        chunks.append(escapeClientHTML(code))
-        chunks.append("</code></pre>\n")
-        inFence = false
-        fenceByte = 0
-        fenceLength = 0
-        fenceLang = ""
+      if let open = parseOpeningFence(line) {
+        flushParagraph(&paragraph)
+        inFence = true
+        fenceByte = open.byte
+        fenceLength = open.length
+        fenceIndent = open.indent
+        fenceLang = open.language
         fenceBody = []
+        i += 1
+        continue
       }
 
-      var paragraph: [String] = []
+      if stringIsEmpty(trimmed) {
+        flushParagraph(&paragraph)
+        i += 1
+        continue
+      }
 
-      while i < lines.count {
-        let line = lines[i]
-        let trimmed = stringTrim(line)
+      if let heading = parseHeading(trimmed) {
+        flushParagraph(&paragraph)
+        let level = min(heading.level + 1, 6)
+        let lvlStr = intToString(level)
+        chunks.append("<h")
+        chunks.append(lvlStr)
+        if let id = heading.id {
+          chunks.append(" id=\"")
+          chunks.append(escapeClientAttr(id))
+          chunks.append("\"")
+        }
+        chunks.append(">")
+        chunks.append(renderInlines(heading.text, depth: 0))
+        chunks.append("</h")
+        chunks.append(lvlStr)
+        chunks.append(">\n")
+        i += 1
+        continue
+      }
 
-        if inFence {
-          if isClosingFence(trimmed, byte: fenceByte, minLength: fenceLength) {
-            flushFence()
-          } else {
-            fenceBody.append(line)
-          }
+      if depth < maxClientDepth, startsBlockquote(line) {
+        flushParagraph(&paragraph)
+        var quotedLines: [String] = []
+        while i < lines.count {
+          guard let stripped = stripBlockquotePrefix(lines[i]) else { break }
+          quotedLines.append(stripped)
           i += 1
-          continue
         }
+        let inner = renderClient(stringJoin(quotedLines, separator: "\n"), depth: depth + 1)
+        chunks.append("<blockquote>\n")
+        chunks.append(inner)
+        chunks.append("\n</blockquote>\n")
+        continue
+      }
 
-        if let open = parseOpeningFence(trimmed) {
-          flushParagraph(&paragraph)
-          inFence = true
-          fenceByte = open.byte
-          fenceLength = open.length
-          fenceLang = open.language
-          fenceBody = []
-          i += 1
-          continue
-        }
+      if let table = parseClientTable(lines: lines, start: i) {
+        flushParagraph(&paragraph)
+        chunks.append(table.html)
+        i = table.nextIndex
+        continue
+      }
 
-        if stringIsEmpty(trimmed) {
-          flushParagraph(&paragraph)
-          i += 1
-          continue
-        }
+      if isThematicBreak(line) {
+        flushParagraph(&paragraph)
+        chunks.append("<hr>\n")
+        i += 1
+        continue
+      }
 
-        if let heading = parseHeading(trimmed) {
-          flushParagraph(&paragraph)
-          let level = min(heading.level + 1, 6)
-          let lvlStr = intToString(level)
-          chunks.append("<h")
-          chunks.append(lvlStr)
-          chunks.append(">")
-          chunks.append(renderInlines(heading.text, depth: 0))
-          chunks.append("</h")
-          chunks.append(lvlStr)
-          chunks.append(">\n")
-          i += 1
-          continue
-        }
-
-        if depth < maxClientDepth, stringStartsWith(trimmed, ">") {
-          flushParagraph(&paragraph)
-          var quotedLines: [String] = []
-          while i < lines.count {
-            let qTrimmed = stringTrim(lines[i])
-            if stringStartsWith(qTrimmed, "> ") {
-              quotedLines.append(stringSubstring(qTrimmed, from: 2))
-              i += 1
-            } else if stringEquals(qTrimmed, ">") {
-              quotedLines.append("")
-              i += 1
-            } else if stringStartsWith(qTrimmed, ">") {
-              quotedLines.append(stringSubstring(qTrimmed, from: 1))
-              i += 1
-            } else {
-              break
-            }
-          }
-          let inner = renderClient(stringJoin(quotedLines, separator: "\n"), depth: depth + 1)
-          chunks.append("<blockquote>\n")
-          chunks.append(inner)
-          chunks.append("\n</blockquote>\n")
-          continue
-        }
-
-        if let table = parseClientTable(lines: lines, start: i) {
-          flushParagraph(&paragraph)
-          chunks.append(table.html)
-          i = table.nextIndex
-          continue
-        }
-
-        if stringStartsWith(trimmed, "- ") || stringStartsWith(trimmed, "* ") {
-          flushParagraph(&paragraph)
-          chunks.append("<ul>\n")
-          while i < lines.count {
-            let itemLine = stringTrim(lines[i])
-            if stringStartsWith(itemLine, "- ") || stringStartsWith(itemLine, "* ") {
-              let text = stringSubstring(itemLine, from: 2)
-              chunks.append("<li>")
-              chunks.append(renderInlines(text, depth: 0))
-              chunks.append("</li>\n")
-              i += 1
-            } else {
-              break
-            }
-          }
-          chunks.append("</ul>\n")
-          continue
-        }
-
-        if let itemText = orderedListItemText(trimmed) {
-          flushParagraph(&paragraph)
-          chunks.append("<ol>\n")
-          var text = itemText
-          while true {
+      if stringStartsWith(trimmed, "- ") || stringStartsWith(trimmed, "* ") || stringStartsWith(trimmed, "+ ") {
+        flushParagraph(&paragraph)
+        chunks.append("<ul>\n")
+        while i < lines.count {
+          let itemLine = stringTrim(lines[i])
+          if isThematicBreak(lines[i]) { break }
+          if stringStartsWith(itemLine, "- ") || stringStartsWith(itemLine, "* ") || stringStartsWith(itemLine, "+ ") {
+            let text = stringSubstring(itemLine, from: 2)
             chunks.append("<li>")
             chunks.append(renderInlines(text, depth: 0))
             chunks.append("</li>\n")
             i += 1
-            guard i < lines.count else { break }
-            let next = stringTrim(lines[i])
-            guard let more = orderedListItemText(next) else { break }
-            text = more
+          } else {
+            break
           }
-          chunks.append("</ol>\n")
-          continue
         }
-
-        paragraph.append(line)
-        i += 1
+        chunks.append("</ul>\n")
+        continue
       }
 
-      if inFence {
-        // Streaming: still emit the open fence body as a code block.
-        flushFence()
+      if let firstItem = parseOrderedListItem(trimmed) {
+        flushParagraph(&paragraph)
+        if firstItem.start != 1 {
+          chunks.append("<ol start=\"")
+          chunks.append(intToString(firstItem.start))
+          chunks.append("\">\n")
+        } else {
+          chunks.append("<ol>\n")
+        }
+        var text = firstItem.text
+        while true {
+          chunks.append("<li>")
+          chunks.append(renderInlines(text, depth: 0))
+          chunks.append("</li>\n")
+          i += 1
+          guard i < lines.count else { break }
+          let next = stringTrim(lines[i])
+          guard let more = parseOrderedListItem(next) else { break }
+          text = more.text
+        }
+        chunks.append("</ol>\n")
+        continue
       }
-      flushParagraph(&paragraph)
-      return stringTrim(stringJoin(chunks, separator: ""))
+
+      paragraph.append(line)
+      i += 1
     }
 
-    private static func parseOpeningFence(_ line: String) -> (byte: UInt8, length: Int, language: String)? {
-      let utf8 = Array(line.utf8)
-      guard !utf8.isEmpty, utf8[0] == 96 || utf8[0] == 126 else { return nil }
-      let marker = utf8[0]
-      var run = 0
-      while run < utf8.count, utf8[run] == marker { run += 1 }
-      guard run >= 3 else { return nil }
-      if marker == 96 {
-        for j in run..<utf8.count where utf8[j] == 96 { return nil }
-      }
-      let lang = stringTrim(String(decoding: utf8[run..<utf8.count], as: UTF8.self))
-      return (marker, run, lang)
+    if inFence {
+      // Streaming: still emit the open fence body as a code block.
+      flushFence()
     }
+    flushParagraph(&paragraph)
+    return stringTrim(stringJoin(chunks, separator: ""))
+  }
 
-    private static func isClosingFence(_ line: String, byte: UInt8, minLength: Int) -> Bool {
-      let utf8 = Array(line.utf8)
-      var run = 0
-      while run < utf8.count, utf8[run] == byte { run += 1 }
-      guard run >= minLength else { return false }
-      for j in run..<utf8.count {
-        if utf8[j] != 32 && utf8[j] != 9 { return false }
-      }
-      return true
+  private static func stripLeadingSpaces(_ line: String, upTo maxSpaces: Int) -> String {
+    guard maxSpaces > 0 else { return line }
+    let utf8 = Array(line.utf8)
+    var removed = 0
+    while removed < maxSpaces && removed < utf8.count && utf8[removed] == 32 {
+      removed += 1
     }
+    guard removed > 0 else { return line }
+    return String(decoding: utf8[removed..<utf8.count], as: UTF8.self)
+  }
 
-    private static func parseHeading(_ line: String) -> (level: Int, text: String)? {
-      var level = 0
-      let utf8 = Array(line.utf8)
-      while level < utf8.count, utf8[level] == 35 /* # */, level < 6 {
-        level += 1
-      }
-      guard level > 0, level < utf8.count, utf8[level] == 32 else { return nil }
-      let text = stringTrim(stringSubstring(line, from: level + 1))
-      return (level, text)
-    }
+  private static func startsBlockquote(_ line: String) -> Bool {
+    let utf8 = Array(line.utf8)
+    var lead = 0
+    while lead < utf8.count && lead < 3 && utf8[lead] == 32 { lead += 1 }
+    return lead < utf8.count && utf8[lead] == 62 /* '>' */
+  }
 
-    /// `1. item` → `item`. Marker is 1–9 digits, then `. `.
-    private static func orderedListItemText(_ line: String) -> String? {
-      let utf8 = Array(line.utf8)
-      var i = 0
-      while i < utf8.count, utf8[i] >= 48, utf8[i] <= 57 {
-        i += 1
-        if i > 9 { return nil }
-      }
-      guard i > 0, i + 1 < utf8.count, utf8[i] == 46, utf8[i + 1] == 32 else { return nil }
-      return stringSubstring(line, from: i + 2)
+  private static func stripBlockquotePrefix(_ line: String) -> String? {
+    let utf8 = Array(line.utf8)
+    var lead = 0
+    while lead < utf8.count && lead < 3 && utf8[lead] == 32 { lead += 1 }
+    guard lead < utf8.count, utf8[lead] == 62 /* '>' */ else { return nil }
+    var after = lead + 1
+    if after < utf8.count && utf8[after] == 32 { after += 1 }
+    return String(decoding: utf8[after..<utf8.count], as: UTF8.self)
+  }
+
+  private static func isThematicBreak(_ line: String) -> Bool {
+    let utf8 = Array(line.utf8)
+    var idx = 0
+    while idx < utf8.count && idx < 3 && utf8[idx] == 32 { idx += 1 }
+    guard idx < utf8.count else { return false }
+    let marker = utf8[idx]
+    guard marker == 45 /* '-' */ || marker == 42 /* '*' */ || marker == 95 /* '_' */ else {
+      return false
     }
+    var count = 0
+    while idx < utf8.count {
+      let b = utf8[idx]
+      if b == marker {
+        count += 1
+      } else if b != 32 && b != 9 {
+        return false
+      }
+      idx += 1
+    }
+    return count >= 3
+  }
+
+  private static func parseOpeningFence(_ line: String) -> (byte: UInt8, length: Int, indent: Int, language: String)? {
+    let utf8 = Array(line.utf8)
+    var indent = 0
+    while indent < utf8.count && indent < 3 && utf8[indent] == 32 { indent += 1 }
+    guard indent < utf8.count, utf8[indent] == 96 || utf8[indent] == 126 else { return nil }
+    let marker = utf8[indent]
+    var run = 0
+    while indent + run < utf8.count, utf8[indent + run] == marker { run += 1 }
+    guard run >= 3 else { return nil }
+    let infoStart = indent + run
+    if marker == 96 {
+      for j in infoStart..<utf8.count where utf8[j] == 96 { return nil }
+    }
+    let lang = stringTrim(String(decoding: utf8[infoStart..<utf8.count], as: UTF8.self))
+    return (marker, run, indent, lang)
+  }
+
+  private static func isClosingFence(_ line: String, byte: UInt8, minLength: Int) -> Bool {
+    let utf8 = Array(line.utf8)
+    var idx = 0
+    while idx < utf8.count && idx < 3 && utf8[idx] == 32 { idx += 1 }
+    var run = 0
+    while idx + run < utf8.count, utf8[idx + run] == byte { run += 1 }
+    guard run >= minLength else { return false }
+    for j in (idx + run)..<utf8.count {
+      if utf8[j] != 32 && utf8[j] != 9 { return false }
+    }
+    return true
+  }
+
+  private static func extractHeadingID(_ text: String) -> (text: String, id: String?) {
+    let bytes = Array(text.utf8)
+    var end = bytes.count
+    while end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
+    guard end >= 4, bytes[end - 1] == 125 /* '}' */ else { return (text, nil) }
+    var i = 0
+    var lastSafeOffset = 0
+    while i < end {
+      if bytes[i] == 92, i + 1 < end {
+        i += 2
+        continue
+      }
+      if bytes[i] == 96 {
+        var run = 1
+        while i + run < end, bytes[i + run] == 96 { run += 1 }
+        var k = i + run
+        var matched = false
+        while k < end {
+          if bytes[k] == 96 {
+            var closeRun = 1
+            while k + closeRun < end, bytes[k + closeRun] == 96 { closeRun += 1 }
+            if closeRun == run {
+              i = k + closeRun
+              lastSafeOffset = i
+              matched = true
+              break
+            }
+            k += closeRun
+          } else {
+            k += 1
+          }
+        }
+        if !matched { i += run }
+        continue
+      }
+      i += 1
+    }
+    var open = end - 2
+    while open >= lastSafeOffset {
+      if bytes[open] == 125 /* '}' */ { return (text, nil) }
+      if bytes[open] == 123 /* '{' */ && open + 1 < end - 1 && bytes[open + 1] == 35 /* '#' */ {
+        var backslashes = 0
+        var b = open - 1
+        while b >= lastSafeOffset && bytes[b] == 92 {
+          backslashes += 1
+          b -= 1
+        }
+        if backslashes % 2 == 1 { return (text, nil) }
+        let id = stringTrim(String(decoding: bytes[(open + 2)..<(end - 1)], as: UTF8.self))
+        guard !stringIsEmpty(id) else { return (text, nil) }
+        var textEnd = open
+        while textEnd > 0 && (bytes[textEnd - 1] == 32 || bytes[textEnd - 1] == 9) {
+          textEnd -= 1
+        }
+        let stripped = String(decoding: bytes[0..<textEnd], as: UTF8.self)
+        return (stripped, id)
+      }
+      open -= 1
+    }
+    return (text, nil)
+  }
+
+  private static func parseHeading(_ line: String) -> (level: Int, text: String, id: String?)? {
+    var level = 0
+    let utf8 = Array(line.utf8)
+    while level < utf8.count, utf8[level] == 35 /* # */, level < 6 {
+      level += 1
+    }
+    guard level > 0, level < utf8.count, utf8[level] == 32 else { return nil }
+    let rawText = stringTrim(stringSubstring(line, from: level + 1))
+    let extracted = extractHeadingID(rawText)
+    return (level, extracted.text, extracted.id)
+  }
+
+  /// `7. item` → `(7, "item")`. Marker is 1–9 digits, then `. `.
+  private static func parseOrderedListItem(_ line: String) -> (start: Int, text: String)? {
+    let utf8 = Array(line.utf8)
+    var i = 0
+    var number = 0
+    while i < utf8.count, utf8[i] >= 48, utf8[i] <= 57 {
+      number = number * 10 + Int(utf8[i] - 48)
+      i += 1
+      if i > 9 { return nil }
+    }
+    guard i > 0, i + 1 < utf8.count, utf8[i] == 46, utf8[i + 1] == 32 else { return nil }
+    return (number, stringSubstring(line, from: i + 2))
+  }
 
     private static func splitClientTableRow(_ line: String) -> [String]? {
       let bytes = Array(stringTrim(line).utf8)
@@ -470,7 +587,8 @@ public struct MarkdownRenderer {
       while i < lines.count {
         let rowTrimmed = stringTrim(lines[i])
         if stringIsEmpty(rowTrimmed) || !stringContains(rowTrimmed, "|") { break }
-        if parseOpeningFence(rowTrimmed) != nil || parseHeading(rowTrimmed) != nil { break }
+        if let _ = parseOpeningFence(lines[i]) { break }
+        if let _ = parseHeading(rowTrimmed) { break }
         guard let rowCells = splitClientTableRow(rowTrimmed) else { break }
         if !wroteBody {
           parts.append("<tbody>")
@@ -493,19 +611,6 @@ public struct MarkdownRenderer {
       if wroteBody { parts.append("</tbody>") }
       parts.append("</table></div>\n")
       return (stringJoin(parts, separator: ""), i)
-    }
-
-    private static func isSafeClientURL(_ destination: String) -> Bool {
-      let bytes = Array(destination.utf8)
-      if bytes.isEmpty { return false }
-      for b in bytes where b <= 32 || b == 127 { return false }
-      let lower = stringLowercased(destination)
-      if stringStartsWith(lower, "//") || stringStartsWith(lower, "/\\") || stringStartsWith(lower, "\\\\") {
-        return false
-      }
-      return stringStartsWith(lower, "https://") || stringStartsWith(lower, "http://")
-        || stringStartsWith(lower, "mailto:") || stringStartsWith(lower, "#")
-        || stringStartsWith(lower, "/")
     }
 
     private static func renderInlines(_ text: String, depth: Int = 0) -> String {
@@ -575,6 +680,7 @@ public struct MarkdownRenderer {
       // Track unclosed scans so adversarial inputs never degrade to O(n^2).
       var unmatchedBackticksMask: UInt64 = 0
       var unmatchedLongBackticks: Set<Int> = []
+      var emphasisScanBudget = max(256, bytes.count * 4)
       func isBacktickLengthUnmatched(_ length: Int) -> Bool {
         length <= 64
           ? ((unmatchedBackticksMask & (UInt64(1) << UInt64(length - 1))) != 0)
@@ -590,6 +696,8 @@ public struct MarkdownRenderer {
       func findEmphasisClose(from start: Int, byte: UInt8, length: Int) -> Int? {
         var j = start
         while j + length <= bytes.count {
+          emphasisScanBudget -= 1
+          if emphasisScanBudget <= 0 { return nil }
           if bytes[j] == 92 { j += 2; continue }
           if bytes[j] == 96 {
             // Skip complete multi-backtick code span so delimiters inside it stay literal.
@@ -616,13 +724,14 @@ public struct MarkdownRenderer {
             continue
           }
           if bytes[j] == byte {
-            var ok = true
-            var offset = 1
-            while offset < length {
-              if bytes[j + offset] != byte { ok = false; break }
-              offset += 1
+            var closeRunEnd = j + 1
+            while closeRunEnd < bytes.count, bytes[closeRunEnd] == byte { closeRunEnd += 1 }
+            let closeRunLen = closeRunEnd - j
+            if closeRunLen >= length && flanking(j, closeRunLen).closes {
+              return j
             }
-            if ok && flanking(j, length).closes { return j }
+            j = closeRunEnd
+            continue
           }
           j += 1
         }
@@ -725,46 +834,58 @@ public struct MarkdownRenderer {
             }
             if depthParen == 0 {
               let destination = slice(endLabel + 2, endURL)
-              if isSafeClientURL(destination) {
+              if isSafeDestination(destination, allowMailto: true) {
                 appendRaw("<a href=\"")
                 appendRaw(escapeClientAttr(destination))
                 appendRaw("\">")
                 appendRaw(renderInlines(slice(i + 1, endLabel), depth: depth + 1))
                 appendRaw("</a>")
-                i = endURL + 1; continue
+              } else {
+                appendRaw(renderInlines(slice(i + 1, endLabel), depth: depth + 1))
               }
+              i = endURL + 1; continue
             } else if !sawCloseParen || parenScanBudget <= 0 {
               noCloseParen = true
             }
           }
         }
         if byte == 42 || byte == 95 {
-          var runLen = 1
-          while i + runLen < bytes.count, bytes[i + runLen] == byte { runLen += 1 }
+          var runEnd = i + 1
+          while runEnd < bytes.count, bytes[runEnd] == byte { runEnd += 1 }
+          let runLen = runEnd - i
           let isStar = byte == 42
+          let runFlank = flanking(i, runLen)
+          if !runFlank.opens || emphasisScanBudget <= 0 {
+            appendEscapedSlice(i, runEnd)
+            i = runEnd
+            continue
+          }
           if runLen >= 3 {
             let skip3 = isStar ? noCloseStar3 : noCloseUnder3
-            if !skip3 && flanking(i, 3).opens {
-              if let closing = findEmphasisClose(from: i + 3, byte: byte, length: 3) {
+            if !skip3 {
+              if let closing = findEmphasisClose(from: runEnd, byte: byte, length: 3) {
+                if runLen > 3 { appendEscapedSlice(i, runEnd - 3) }
                 appendRaw("<strong><em>")
-                appendRaw(renderInlines(slice(i + 3, closing), depth: depth + 1))
+                appendRaw(renderInlines(slice(runEnd, closing), depth: depth + 1))
                 appendRaw("</em></strong>")
-                i = closing + 3; continue
+                i = closing + 3
+                continue
               }
               if isStar { noCloseStar3 = true } else { noCloseUnder3 = true }
             }
-            // No matching 3-delimiter close: handle `***bold** italic*` vs `***italic* bold**`
-            // by opening with the single delimiter if a matching single closer sits past a double closer.
+            // No matching 3-delimiter close: handle `***bold** italic*` vs `***italic* bold**`.
             let noClose1From = isStar ? noCloseStar1From : noCloseUnder1From
             let skip2 = isStar ? noCloseStar2 : noCloseUnder2
-            if !skip2 && flanking(i, 1).opens {
-              if let close2 = findEmphasisClose(from: i + 3, byte: byte, length: 2) {
+            if !skip2 {
+              if let close2 = findEmphasisClose(from: runEnd, byte: byte, length: 2) {
                 if close2 + 2 < noClose1From {
                   if let close1 = findEmphasisClose(from: close2 + 2, byte: byte, length: 1) {
+                    if runLen > 3 { appendEscapedSlice(i, runEnd - 3) }
                     appendRaw("<em>")
-                    appendRaw(renderInlines(slice(i + 1, close1), depth: depth + 1))
+                    appendRaw(renderInlines(slice(runEnd - 2, close1), depth: depth + 1))
                     appendRaw("</em>")
-                    i = close1 + 1; continue
+                    i = close1 + 1
+                    continue
                   }
                   if isStar {
                     if close2 + 2 < noCloseStar1From { noCloseStar1From = close2 + 2 }
@@ -775,34 +896,56 @@ public struct MarkdownRenderer {
               }
             }
           }
-          let length = runLen >= 2 ? 2 : 1
-          let skip =
-            length == 2
-            ? (isStar ? noCloseStar2 : noCloseUnder2)
-            : (i + length >= (isStar ? noCloseStar1From : noCloseUnder1From))
-          if !skip && flanking(i, length).opens {
-            if let closing = findEmphasisClose(from: i + length, byte: byte, length: length) {
-              let tag = length == 2 ? "strong" : "em"
-              appendRaw("<")
-              appendRaw(tag)
-              appendRaw(">")
-              appendRaw(renderInlines(slice(i + length, closing), depth: depth + 1))
-              appendRaw("</")
-              appendRaw(tag)
-              appendRaw(">")
-              i = closing + length; continue
-            }
-            if length == 2 {
-              if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
-            } else {
-              if isStar {
-                if i + length < noCloseStar1From { noCloseStar1From = i + length }
-              } else {
-                if i + length < noCloseUnder1From { noCloseUnder1From = i + length }
+          if runLen >= 2 {
+            let skip2 = isStar ? noCloseStar2 : noCloseUnder2
+            if !skip2 {
+              if let closing = findEmphasisClose(from: runEnd, byte: byte, length: 2) {
+                let noClose1From = isStar ? noCloseStar1From : noCloseUnder1From
+                let hasInnerSingle: Bool
+                if runLen >= 3 && runEnd < noClose1From,
+                  let inner1 = findEmphasisClose(from: runEnd, byte: byte, length: 1),
+                  inner1 < closing
+                {
+                  hasInnerSingle = true
+                } else {
+                  hasInnerSingle = false
+                }
+                if hasInnerSingle {
+                  if runLen > 3 { appendEscapedSlice(i, runEnd - 3) }
+                  appendRaw("<strong>")
+                  appendRaw(renderInlines(slice(runEnd - 1, closing), depth: depth + 1))
+                  appendRaw("</strong>")
+                } else {
+                  if runLen > 2 { appendEscapedSlice(i, runEnd - 2) }
+                  appendRaw("<strong>")
+                  appendRaw(renderInlines(slice(runEnd, closing), depth: depth + 1))
+                  appendRaw("</strong>")
+                }
+                i = closing + 2
+                continue
               }
+              if isStar { noCloseStar2 = true } else { noCloseUnder2 = true }
             }
           }
-          appendEscapedSlice(i, i + length); i += length; continue
+          let noClose1From = isStar ? noCloseStar1From : noCloseUnder1From
+          if runEnd < noClose1From {
+            if let closing = findEmphasisClose(from: runEnd, byte: byte, length: 1) {
+              if runLen > 1 { appendEscapedSlice(i, runEnd - 1) }
+              appendRaw("<em>")
+              appendRaw(renderInlines(slice(runEnd, closing), depth: depth + 1))
+              appendRaw("</em>")
+              i = closing + 1
+              continue
+            }
+            if isStar {
+              if runEnd < noCloseStar1From { noCloseStar1From = runEnd }
+            } else {
+              if runEnd < noCloseUnder1From { noCloseUnder1From = runEnd }
+            }
+          }
+          appendEscapedSlice(i, runEnd)
+          i = runEnd
+          continue
         }
         // Copy plain text runs in bulk without per-character String allocations.
         let runStart = i
@@ -841,7 +984,6 @@ public struct MarkdownRenderer {
       return s
     }
   }
-#endif
 
 #if SERVER
   /// Visitor that converts Markdown AST to HTMLContent
@@ -854,19 +996,33 @@ public struct MarkdownRenderer {
 
     mutating func visitHeading(_ heading: Heading) {
       let level = min(heading.level + 1, 6)
-      let text = heading.plainText
+      let children = Array(heading.children)
 
-      // An id only where the text names one: `{#custom-id}`
-      if let match = Self.headingAnchorRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-        let idRange = Range(match.range(at: 1), in: text),
-        let fullRange = Range(match.range, in: text)
-      {
-        html += "<h\(level) id=\"\(escapeAttribute(String(text[idRange])))\">"
-        html += escapeHTML(String(text[text.startIndex..<fullRange.lowerBound]))
-      } else {
-        html += "<h\(level)>"
-        descendInto(heading)
+      // Strip `{#custom-id}` only from the trailing Text node so inline formatting
+      // (`*em*`, `**strong**`, `` `code` ``) in the heading stays intact.
+      if let lastText = children.last as? Text {
+        let raw = lastText.string
+        if let match = Self.headingAnchorRegex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+          let idRange = Range(match.range(at: 1), in: raw),
+          let fullRange = Range(match.range, in: raw)
+        {
+          let id = String(raw[idRange]).trimmingCharacters(in: .whitespaces)
+          if !id.isEmpty {
+            let trimmedTail = String(raw[raw.startIndex..<fullRange.lowerBound])
+            html += "<h\(level) id=\"\(escapeAttribute(id))\">"
+            for child in children.dropLast() {
+              visit(child)
+            }
+            if !trimmedTail.isEmpty {
+              html += escapeHTML(trimmedTail)
+            }
+            html += "</h\(level)>\n"
+            return
+          }
+        }
       }
+      html += "<h\(level)>"
+      descendInto(heading)
       html += "</h\(level)>\n"
     }
 
@@ -898,16 +1054,7 @@ public struct MarkdownRenderer {
     }
 
     private func isSafeURL(_ destination: String, allowMailto: Bool) -> Bool {
-      guard !destination.isEmpty, !destination.utf8.contains(where: { $0 <= 32 || $0 == 127 }) else {
-        return false
-      }
-      let lower = destination.lowercased()
-      if lower.hasPrefix("//") || lower.hasPrefix("/\\") || lower.hasPrefix("\\") { return false }
-      if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("#") || lower.hasPrefix("/") {
-        return true
-      }
-      if allowMailto && lower.hasPrefix("mailto:") { return true }
-      return !destination.contains(":")
+      MarkdownRenderer.isSafeDestination(destination, allowMailto: allowMailto)
     }
 
     mutating func visitLink(_ link: Link) {
@@ -952,8 +1099,14 @@ public struct MarkdownRenderer {
     }
 
     mutating func visitCodeBlock(_ codeBlock: CodeBlock) {
-      let language = codeBlock.language ?? "plaintext"
-      let code = codeBlock.code.trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawLanguage = codeBlock.language ?? ""
+      let language = rawLanguage.isEmpty ? "plaintext" : rawLanguage
+      // Preserve leading indentation and internal/trailing whitespace; only
+      // strip the single structural terminal newline appended by CommonMark.
+      var code = codeBlock.code
+      if code.hasSuffix("\n") {
+        code.removeLast()
+      }
       if language == "mermaid" {
         html += "<pre class=\"mermaid\">"
         html += escapeHTML(code)
@@ -980,7 +1133,11 @@ public struct MarkdownRenderer {
     }
 
     mutating func visitOrderedList(_ orderedList: OrderedList) {
-      html += "<ol>\n"
+      if orderedList.startIndex != 1 {
+        html += "<ol start=\"\(orderedList.startIndex)\">\n"
+      } else {
+        html += "<ol>\n"
+      }
       descendInto(orderedList)
       html += "</ol>\n"
     }
@@ -1055,9 +1212,9 @@ public struct MarkdownRenderer {
     }
 
     mutating func visitTableHead(_ tableHead: Table.Head) {
-      html += "<thead>"
+      html += "<thead><tr>"
       descendInto(tableHead)
-      html += "</thead>"
+      html += "</tr></thead>"
     }
 
     mutating func visitTableBody(_ tableBody: Table.Body) {
