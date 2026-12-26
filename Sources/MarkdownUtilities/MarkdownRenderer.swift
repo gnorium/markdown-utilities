@@ -45,8 +45,8 @@ public struct MarkdownRenderer {
     codeBlock: ((String, String) -> String)? = nil
   ) -> String {
     #if CLIENT
-      let _ = imagePolicy
-      return renderClient(markdown)
+      let _ = codeBlock
+      return renderClient(markdown, imagePolicy: imagePolicy)
     #elseif SERVER
       let normalized = markdown
         .replacingOccurrences(of: "\r\n", with: "\n")
@@ -54,8 +54,9 @@ public struct MarkdownRenderer {
       if exceedsServerNestingSafety(normalized) {
         return renderBoundedPlainTextHTML(normalized)
       }
-      let document = Document(parsing: normalized)
-      var visitor = HTMLVisitor(imagePolicy: imagePolicy)
+      let document = Document(parsing: normalized, options: .disableSmartOpts)
+      let sourceIndex = ServerSourceIndex(normalized)
+      var visitor = HTMLVisitor(imagePolicy: imagePolicy, sourceIndex: sourceIndex)
       visitor.codeBlock = codeBlock
       visitor.visit(document)
       return visitor.html.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -522,15 +523,17 @@ public struct MarkdownRenderer {
       if let maxCharacters,
         let sliced = sliceForPlainTextPreview(normalized, maxCharacters: maxCharacters)
       {
-        var reader = PlainTextReader(maxCharacters: maxCharacters)
-        reader.visit(Document(parsing: sliced))
-        if reader.emittedCount >= maxCharacters {
-          return reader.output
+        let slicedIndex = ServerSourceIndex(sliced)
+        var reader = PlainTextReader(maxCharacters: maxCharacters, sourceIndex: slicedIndex)
+        reader.visit(Document(parsing: sliced, options: .disableSmartOpts))
+        if reader.reachedLimit {
+          return reader.result
         }
       }
-      var reader = PlainTextReader(maxCharacters: maxCharacters)
-      reader.visit(Document(parsing: normalized))
-      return reader.output
+      let sourceIndex = ServerSourceIndex(normalized)
+      var reader = PlainTextReader(maxCharacters: maxCharacters, sourceIndex: sourceIndex)
+      reader.visit(Document(parsing: normalized, options: .disableSmartOpts))
+      return reader.result
     }
 
     private static func exceedsServerNestingSafety(_ normalized: String) -> Bool {
@@ -544,7 +547,19 @@ public struct MarkdownRenderer {
     private static func exceedsInlineNestingLimit(_ normalized: String, maxDepth: Int) -> Bool {
       let bytes = Array(normalized.utf8)
       let count = bytes.count
-      if count < maxDepth * 2 { return false }
+      if maxDepth > count / 2 { return false }
+
+      // Lazy O(n) shared backtick run index eliminates quadratic rescans on
+      // unmatched backtick runs of distinct lengths (`F27`).
+      var backticks: BacktickIndex? = nil
+      func closingBacktick(after minPos: Int, length: Int) -> Int? {
+        if let existing = backticks {
+          return existing.closingRun(after: minPos, length: length)
+        }
+        let built = BacktickIndex(bytes: bytes, start: 0, end: count)
+        backticks = built
+        return built.closingRun(after: minPos, length: length)
+      }
 
       @inline(__always)
       func isASCIIWS(_ b: UInt8) -> Bool {
@@ -664,23 +679,12 @@ public struct MarkdownRenderer {
           if b == 0x60 {
             var run = 1
             while i + run < lineEnd && bytes[i + run] == 0x60 { run += 1 }
-            // Skip inline code span if closed on this line (bounded lookahead).
-            var j = i + run
-            var foundClose = -1
-            while j < lineEnd {
-              if bytes[j] == 0x60 {
-                var cRun = 1
-                while j + cRun < lineEnd && bytes[j + cRun] == 0x60 { cRun += 1 }
-                if cRun == run {
-                  foundClose = j + cRun
-                  break
-                }
-                j += cRun
-              } else {
-                j += 1
-              }
+            // Skip inline code span if closed on this line via shared O(log K) BacktickIndex (`F27`).
+            if let closing = closingBacktick(after: i + run, length: run), closing < lineEnd {
+              i = closing + run
+            } else {
+              i += run
             }
-            i = foundClose >= 0 ? foundClose : i + run
             continue
           }
           if b == 0x5B {  // '['
@@ -793,22 +797,92 @@ public struct MarkdownRenderer {
       return paragraphs.joined(separator: "\n")
     }
 
+    /// Grapheme-safe whitespace-collapsing plain-text accumulator (`F26`).
+    /// Keeps the trailing extended grapheme cluster open across inline-node
+    /// boundaries so combining marks (e.g. `` `a` `` + U+0301), ZWJ sequences,
+    /// and regional indicators never split at `maxCharacters`.
+    private struct CollapsedPlainTextAccumulator {
+      let maxCharacters: Int?
+      private var finalized = ""
+      private var trailingCluster = ""
+      private var finalizedCount = 0
+      private var pendingSpace = false
+      var reachedLimit = false
+
+      var hasOutput: Bool {
+        !finalized.isEmpty || !trailingCluster.isEmpty
+      }
+
+      var result: String {
+        trailingCluster.isEmpty ? finalized : finalized + trailingCluster
+      }
+
+      init(maxCharacters: Int? = nil) {
+        self.maxCharacters = maxCharacters
+        if let limit = maxCharacters {
+          finalized.reserveCapacity(min(limit, 1_024))
+        }
+      }
+
+      mutating func markBreak() {
+        guard !reachedLimit else { return }
+        if hasOutput { pendingSpace = true }
+      }
+
+      private mutating func emitScalar(_ scalar: Unicode.Scalar) {
+        guard !reachedLimit else { return }
+        if trailingCluster.isEmpty {
+          if let limit = maxCharacters, finalizedCount >= limit {
+            reachedLimit = true
+            return
+          }
+          trailingCluster.unicodeScalars.append(scalar)
+          return
+        }
+        trailingCluster.unicodeScalars.append(scalar)
+        let nextBoundary = trailingCluster.index(after: trailingCluster.startIndex)
+        if nextBoundary < trailingCluster.endIndex {
+          // The leading extended grapheme cluster is now definitively finalized.
+          finalized.append(contentsOf: trailingCluster[..<nextBoundary])
+          finalizedCount += 1
+          if let limit = maxCharacters, finalizedCount >= limit {
+            trailingCluster = ""
+            reachedLimit = true
+            return
+          }
+          trailingCluster = String(trailingCluster[nextBoundary...])
+        }
+      }
+
+      mutating func appendCollapsed(_ chunk: String) {
+        guard !reachedLimit else { return }
+        for scalar in chunk.unicodeScalars {
+          if scalar.properties.isWhitespace {
+            if hasOutput { pendingSpace = true }
+          } else {
+            if pendingSpace {
+              emitScalar(" ")
+              pendingSpace = false
+              if reachedLimit { return }
+            }
+            emitScalar(scalar)
+            if reachedLimit { return }
+          }
+        }
+      }
+    }
+
     /// Iterative plain-text extraction used when Markdown exceeds server nesting
     /// limits: strips block-quote, list, and ATX heading prefixes without
     /// recursion, collapsing whitespace and stopping at `maxCharacters`.
     private static func iterativePlainText(_ normalized: String, maxCharacters: Int?) -> String {
-      var output = ""
-      if let limit = maxCharacters {
-        output.reserveCapacity(min(limit, 1_024))
-      }
-      var emittedCount = 0
-      var pendingSpace = false
+      var acc = CollapsedPlainTextAccumulator(maxCharacters: maxCharacters)
 
       let bytes = Array(normalized.utf8)
       let count = bytes.count
       var lineStart = 0
 
-      while lineStart < count {
+      while lineStart < count && !acc.reachedLimit {
         var lineEnd = lineStart
         while lineEnd < count && bytes[lineEnd] != 0x0A { lineEnd += 1 }
         let nextLine = lineEnd < count ? lineEnd + 1 : count
@@ -848,6 +922,7 @@ public struct MarkdownRenderer {
         }
 
         // Strip ATX heading prefix (`#`..`######` followed by whitespace or EOL).
+        var strippedHeading = false
         if pos < lineEnd && bytes[pos] == 0x23 {
           var hashes = 0
           while pos + hashes < lineEnd && hashes < 6 && bytes[pos + hashes] == 0x23 { hashes += 1 }
@@ -857,43 +932,39 @@ public struct MarkdownRenderer {
           {
             pos += hashes
             while pos < lineEnd && (bytes[pos] == 0x20 || bytes[pos] == 0x09) { pos += 1 }
+            strippedHeading = true
           }
         }
 
         if pos < lineEnd {
-          if !output.isEmpty { pendingSpace = true }
-          let lineStr = String(decoding: bytes[pos..<lineEnd], as: UTF8.self)
-          for ch in lineStr {
-            if ch.isWhitespace {
-              if !output.isEmpty { pendingSpace = true }
-            } else {
-              if pendingSpace {
-                if let limit = maxCharacters, emittedCount >= limit { return output }
-                output.append(" ")
-                emittedCount += 1
-                pendingSpace = false
-              }
-              if let limit = maxCharacters, emittedCount >= limit { return output }
-              output.append(ch)
-              emittedCount += 1
-            }
+          acc.markBreak()
+          var lineStr = String(decoding: bytes[pos..<lineEnd], as: UTF8.self)
+          if strippedHeading {
+            lineStr = extractHeadingID(lineStr).text
           }
+          acc.appendCollapsed(lineStr)
         }
 
         lineStart = nextLine
       }
-      return output
+      return acc.result
     }
 
     /// Pre-slices very large Markdown inputs on a safe top-level blank-line
     /// boundary once generous non-syntax content has accumulated (and no
     /// reference-style link pattern was seen), avoiding full-body AST allocation
-    /// for 500-character previews (`F01`).
+    /// for 500-character previews (`F01`, `F25`).
     private static func sliceForPlainTextPreview(_ normalized: String, maxCharacters: Int) -> String? {
-      let minTotalBytes = max(maxCharacters * 16, 8_192)
+      let byteCount = normalized.utf8.count
+      guard maxCharacters < byteCount else { return nil }
+      let scaled16 = maxCharacters.multipliedReportingOverflow(by: 16)
+      guard !scaled16.overflow else { return nil }
+      let minTotalBytes = max(scaled16.partialValue, 8_192)
+      guard byteCount > minTotalBytes else { return nil }
+      let scaled4 = maxCharacters.multipliedReportingOverflow(by: 4)
+      guard !scaled4.overflow else { return nil }
+      let targetVisibleUnits = max(scaled4.partialValue, 2_048)
       let bytes = Array(normalized.utf8)
-      guard bytes.count > minTotalBytes else { return nil }
-      let targetVisibleUnits = max(maxCharacters * 4, 2_048)
 
       var visibleUnits = 0
       var inFence = false
@@ -988,90 +1059,472 @@ public struct MarkdownRenderer {
       return nil
     }
 
+    /// Original UTF-8 line index for SERVER `swift-markdown` AST inspection:
+    /// preserves raw escapes for heading IDs (`F36`) and video `@[...]` markers
+    /// (`F41`), and determines CommonMark §5.3 tight vs. loose lists (`F39`).
+    fileprivate struct ServerSourceIndex {
+      let bytes: [UInt8]
+      let lineStarts: [Int]
+      let lineEnds: [Int]
+
+      init(_ normalized: String) {
+        let utf8 = Array(normalized.utf8)
+        self.bytes = utf8
+        var starts: [Int] = []
+        var ends: [Int] = []
+        var pos = 0
+        while true {
+          starts.append(pos)
+          var end = pos
+          while end < utf8.count && utf8[end] != 0x0A { end += 1 }
+          ends.append(end)
+          if end >= utf8.count { break }
+          pos = end + 1
+        }
+        self.lineStarts = starts
+        self.lineEnds = ends
+      }
+
+      func lineBytes(at line: Int) -> ArraySlice<UInt8>? {
+        guard line >= 1 && line <= lineStarts.count else { return nil }
+        return bytes[lineStarts[line - 1]..<lineEnds[line - 1]]
+      }
+
+      func slice(_ range: SourceRange) -> [UInt8]? {
+        let startLine = range.lowerBound.line
+        let endLine = range.upperBound.line
+        guard startLine >= 1 && startLine <= lineStarts.count,
+          endLine >= 1 && endLine <= lineStarts.count
+        else { return nil }
+        let startByte = lineStarts[startLine - 1] + (range.lowerBound.column - 1)
+        let endByte = lineStarts[endLine - 1] + (range.upperBound.column - 1)
+        guard startByte >= 0 && startByte <= endByte && endByte <= bytes.count else {
+          return nil
+        }
+        return Array(bytes[startByte..<endByte])
+      }
+
+      func isBlankLine(_ line: Int, quoteDepth: Int) -> Bool {
+        guard line >= 1 && line <= lineStarts.count else { return false }
+        var pos = lineStarts[line - 1]
+        let end = lineEnds[line - 1]
+        var col = 0
+        var partialTab = 0
+        var q = 0
+        while q < quoteDepth {
+          var spaces = 0
+          let savedPos = pos
+          let savedCol = col
+          let savedPartial = partialTab
+          while spaces < 4 {
+            if partialTab > 0 {
+              partialTab -= 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x20 {
+              pos += 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x09 {
+              let tw = 4 - (col % 4)
+              if spaces + tw > 3 { break }
+              pos += 1
+              col += tw
+              spaces += tw
+            } else {
+              break
+            }
+          }
+          if spaces <= 3 && pos < end && bytes[pos] == 0x3E {
+            pos += 1
+            col += 1
+            if pos < end {
+              if bytes[pos] == 0x20 {
+                pos += 1
+                col += 1
+              } else if bytes[pos] == 0x09 {
+                let tw = 4 - (col % 4)
+                pos += 1
+                col += 1
+                partialTab = tw - 1
+              }
+            }
+            q += 1
+          } else {
+            pos = savedPos
+            col = savedCol
+            partialTab = savedPartial
+            break
+          }
+        }
+        while pos < end {
+          let b = bytes[pos]
+          if b != 0x20 && b != 0x09 { return false }
+          pos += 1
+        }
+        return true
+      }
+
+      private func isFencedCodeStartLine(_ line: Int, quoteDepth: Int) -> Bool {
+        guard line >= 1 && line <= lineStarts.count else { return false }
+        var pos = lineStarts[line - 1]
+        let end = lineEnds[line - 1]
+        var col = 0
+        var partialTab = 0
+        var q = 0
+        while q < quoteDepth {
+          var spaces = 0
+          let savedPos = pos
+          let savedCol = col
+          let savedPartial = partialTab
+          while spaces < 4 {
+            if partialTab > 0 {
+              partialTab -= 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x20 {
+              pos += 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x09 {
+              let tw = 4 - (col % 4)
+              if spaces + tw > 3 { break }
+              pos += 1
+              col += tw
+              spaces += tw
+            } else {
+              break
+            }
+          }
+          if spaces <= 3 && pos < end && bytes[pos] == 0x3E {
+            pos += 1
+            col += 1
+            if pos < end && bytes[pos] == 0x20 { pos += 1; col += 1 }
+            q += 1
+          } else {
+            pos = savedPos
+            col = savedCol
+            partialTab = savedPartial
+            break
+          }
+        }
+        // Skip list markers/indentation on the opening line up to fence delimiter.
+        while pos < end && (bytes[pos] == 0x20 || bytes[pos] == 0x09) { pos += 1 }
+        guard pos < end && (bytes[pos] == 0x60 || bytes[pos] == 0x7E) else { return false }
+        let ch = bytes[pos]
+        var run = 0
+        while pos + run < end && bytes[pos + run] == ch { run += 1 }
+        return run >= 3
+      }
+
+      private func lastContentLine(of block: any Markup, quoteDepth: Int) -> Int? {
+        if let item = block as? ListItem {
+          if let lastChild = Array(item.children).last {
+            return lastContentLine(of: lastChild, quoteDepth: quoteDepth)
+          }
+          return item.range?.lowerBound.line
+        }
+        if let ul = block as? UnorderedList {
+          if let lastItem = Array(ul.listItems).last {
+            return lastContentLine(of: lastItem, quoteDepth: quoteDepth)
+          }
+          return ul.range?.lowerBound.line
+        }
+        if let ol = block as? OrderedList {
+          if let lastItem = Array(ol.listItems).last {
+            return lastContentLine(of: lastItem, quoteDepth: quoteDepth)
+          }
+          return ol.range?.lowerBound.line
+        }
+        if let bq = block as? BlockQuote {
+          if let lastChild = Array(bq.children).last {
+            return lastContentLine(of: lastChild, quoteDepth: quoteDepth + 1)
+          }
+          return bq.range?.lowerBound.line
+        }
+        if let cb = block as? CodeBlock, let range = cb.range {
+          var endL = range.upperBound.line
+          let startL = range.lowerBound.line
+          if cb.language == nil && !isFencedCodeStartLine(startL, quoteDepth: quoteDepth) {
+            while endL > startL && isBlankLine(endL, quoteDepth: quoteDepth) {
+              endL -= 1
+            }
+          }
+          return endL
+        }
+        return block.range?.upperBound.line
+      }
+
+      /// CommonMark §5.3 list tightness computed at the list-container level (`F39`).
+      func isTightList(_ list: any ListItemContainer) -> Bool {
+        var qDepth = 0
+        var ancestor = list.parent
+        while let current = ancestor {
+          if current is BlockQuote { qDepth += 1 }
+          ancestor = current.parent
+        }
+
+        func hasBlankLine(after endLine: Int, before nextStartLine: Int) -> Bool {
+          guard endLine + 1 < nextStartLine else { return false }
+          for line in (endLine + 1)..<nextStartLine {
+            if isBlankLine(line, quoteDepth: qDepth) { return true }
+          }
+          return false
+        }
+
+        let items = Array(list.listItems)
+        if items.count > 1 {
+          for idx in 0..<(items.count - 1) {
+            if let endL = lastContentLine(of: items[idx], quoteDepth: qDepth),
+              let nextL = items[idx + 1].range?.lowerBound.line,
+              hasBlankLine(after: endL, before: nextL)
+            {
+              return false
+            }
+          }
+        }
+        for item in items {
+          let blocks = Array(item.children)
+          if blocks.count > 1 {
+            for idx in 0..<(blocks.count - 1) {
+              if let endL = lastContentLine(of: blocks[idx], quoteDepth: qDepth),
+                let nextL = blocks[idx + 1].range?.lowerBound.line,
+                hasBlankLine(after: endL, before: nextL)
+              {
+                return false
+              }
+            }
+          }
+        }
+        return true
+      }
+
+      /// Identifies `{#custom-id}` against original source bytes BEFORE backslash
+      /// unescaping (`F36`), reused identically across HTML and plain-text output.
+      func extractHeadingParts(
+        _ heading: Heading
+      ) -> (children: [any Markup], trailingText: String?, id: String?) {
+        let children = Array(heading.children)
+        guard let lastText = children.last as? Text else {
+          return (children, nil, nil)
+        }
+        let rawToInspect: String?
+        if let range = lastText.range, let rawBytes = slice(range) {
+          let rawStr = String(decoding: rawBytes, as: UTF8.self)
+          if MarkdownRenderer.unescapeMarkdownText(rawBytes) == lastText.string {
+            rawToInspect = rawStr
+          } else if let lineSlice = lineBytes(at: range.upperBound.line) {
+            // Multiline blockquote/list indentation shifted cmark's block_offset;
+            // inspect the raw line itself for unescaped `{#id}`.
+            let lineStr = String(decoding: lineSlice, as: UTF8.self)
+            let extractedLine = MarkdownRenderer.extractHeadingID(lineStr)
+            if let id = extractedLine.id {
+              let extractedUnescaped = MarkdownRenderer.extractHeadingID(lastText.string)
+              if extractedUnescaped.id == id {
+                var prefixChildren = Array(children.dropLast())
+                if extractedUnescaped.text.isEmpty && prefixChildren.last is SoftBreak {
+                  prefixChildren.removeLast()
+                }
+                return (
+                  prefixChildren,
+                  extractedUnescaped.text.isEmpty ? nil : extractedUnescaped.text,
+                  id
+                )
+              }
+            }
+            return (children, nil, nil)
+          } else {
+            rawToInspect = nil
+          }
+        } else {
+          rawToInspect = lastText.string
+        }
+
+        guard let rawSource = rawToInspect else {
+          return (children, nil, nil)
+        }
+        let extracted = MarkdownRenderer.extractHeadingID(rawSource)
+        guard let id = extracted.id else {
+          return (children, nil, nil)
+        }
+        let unescapedTail = MarkdownRenderer.unescapeMarkdownText(Array(extracted.text.utf8))
+        var prefixChildren = Array(children.dropLast())
+        if unescapedTail.isEmpty && prefixChildren.last is SoftBreak {
+          prefixChildren.removeLast()
+        }
+        return (prefixChildren, unescapedTail.isEmpty ? nil : unescapedTail, id)
+      }
+
+      /// Returns `true` iff `text` ends with a literal, unescaped `@` immediately
+      /// preceding a bracketed `[label](dest)` / `[label][ref]` `Link` (`F41`).
+      func isUnescapedTrailingAt(_ text: Text, before link: Link) -> Bool {
+        guard !link.isAutolink else { return false }
+        guard text.string.hasSuffix("@") else { return false }
+        guard let textRange = text.range, let linkRange = link.range else {
+          return true
+        }
+        guard textRange.upperBound == linkRange.lowerBound else { return false }
+        if let linkBytes = slice(linkRange), !linkBytes.isEmpty {
+          if linkBytes[0] != 0x5B /* '[' */ { return false }
+        }
+        if let textBytes = slice(textRange), !textBytes.isEmpty {
+          if textBytes[textBytes.count - 1] == 0x40 /* '@' */ {
+            var bs = 0
+            var k = textBytes.count - 2
+            while k >= 0 && textBytes[k] == 0x5C {
+              bs += 1
+              k -= 1
+            }
+            return bs % 2 == 0
+          }
+          if MarkdownRenderer.unescapeMarkdownText(textBytes) == text.string {
+            return false
+          }
+        }
+        if let lineSlice = lineBytes(at: textRange.upperBound.line) {
+          let lineArr = Array(lineSlice)
+          var i = 0
+          while i + 1 < lineArr.count {
+            if lineArr[i] == 0x40 && lineArr[i + 1] == 0x5B {
+              var bs = 0
+              var k = i - 1
+              while k >= 0 && lineArr[k] == 0x5C { bs += 1; k -= 1 }
+              if bs % 2 == 0 { return true }
+            }
+            i += 1
+          }
+          return false
+        }
+        return !link.isAutolink
+      }
+    }
+
     /// The text a document's syntax holds, in order, a space between blocks,
     /// collapsing whitespace incrementally and stopping early at `maxCharacters`.
     private struct PlainTextReader: MarkupWalker {
-      let maxCharacters: Int?
-      var output = ""
-      var emittedCount = 0
-      var reachedLimit = false
-      private var pendingSpace = false
+      let sourceIndex: ServerSourceIndex
+      private var acc: CollapsedPlainTextAccumulator
 
-      init(maxCharacters: Int? = nil) {
-        self.maxCharacters = maxCharacters
-        if let limit = maxCharacters {
-          output.reserveCapacity(min(limit, 1_024))
-        }
+      var reachedLimit: Bool { acc.reachedLimit }
+      var result: String { acc.result }
+
+      init(maxCharacters: Int? = nil, sourceIndex: ServerSourceIndex) {
+        self.sourceIndex = sourceIndex
+        self.acc = CollapsedPlainTextAccumulator(maxCharacters: maxCharacters)
       }
 
-      private mutating func appendCollapsed(_ chunk: String) {
-        guard !reachedLimit else { return }
-        for ch in chunk {
-          if ch.isWhitespace {
-            if !output.isEmpty { pendingSpace = true }
-          } else {
-            if pendingSpace {
-              if let limit = maxCharacters, emittedCount >= limit {
-                reachedLimit = true
-                return
-              }
-              output.append(" ")
-              emittedCount += 1
-              pendingSpace = false
+      private mutating func visitInlineChildren(_ children: [any Markup]) {
+        var idx = 0
+        while idx < children.count && !acc.reachedLimit {
+          if let text = children[idx] as? Text,
+            idx + 1 < children.count,
+            let link = children[idx + 1] as? Link,
+            sourceIndex.isUnescapedTrailingAt(text, before: link)
+          {
+            let prefix = String(text.string.dropLast())
+            if !prefix.isEmpty {
+              acc.appendCollapsed(prefix)
             }
-            if let limit = maxCharacters, emittedCount >= limit {
-              reachedLimit = true
-              return
-            }
-            output.append(ch)
-            emittedCount += 1
+            visit(link)
+            idx += 2
+            continue
           }
+          visit(children[idx])
+          idx += 1
         }
       }
 
       mutating func defaultVisit(_ markup: any Markup) {
-        guard !reachedLimit else { return }
-        if markup is BlockMarkup, !output.isEmpty { pendingSpace = true }
+        guard !acc.reachedLimit else { return }
+        if markup is BlockMarkup { acc.markBreak() }
         for child in markup.children {
-          if reachedLimit { break }
+          if acc.reachedLimit { break }
+          visit(child)
+        }
+      }
+      mutating func visitHeading(_ heading: Heading) {
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
+        let parts = sourceIndex.extractHeadingParts(heading)
+        visitInlineChildren(parts.children)
+        if let tail = parts.trailingText {
+          acc.appendCollapsed(tail)
+        }
+      }
+      mutating func visitParagraph(_ paragraph: Paragraph) {
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
+        visitInlineChildren(Array(paragraph.children))
+      }
+      mutating func visitEmphasis(_ emphasis: Emphasis) {
+        guard !acc.reachedLimit else { return }
+        visitInlineChildren(Array(emphasis.children))
+      }
+      mutating func visitStrong(_ strong: Strong) {
+        guard !acc.reachedLimit else { return }
+        visitInlineChildren(Array(strong.children))
+      }
+      mutating func visitStrikethrough(_ strikethrough: Strikethrough) {
+        guard !acc.reachedLimit else { return }
+        visitInlineChildren(Array(strikethrough.children))
+      }
+      mutating func visitTableCell(_ tableCell: Table.Cell) {
+        guard !acc.reachedLimit else { return }
+        guard tableCell.colspan > 0 && tableCell.rowspan > 0 else { return }
+        acc.markBreak()
+        visitInlineChildren(Array(tableCell.children))
+      }
+      mutating func visitListItem(_ listItem: ListItem) {
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
+        if let checkbox = listItem.checkbox {
+          switch checkbox {
+          case .checked:
+            acc.appendCollapsed("[x] ")
+          case .unchecked:
+            acc.appendCollapsed("[ ] ")
+          }
+        }
+        for child in listItem.children {
+          if acc.reachedLimit { break }
           visit(child)
         }
       }
       mutating func visitText(_ text: Text) {
-        guard !reachedLimit else { return }
-        appendCollapsed(text.string)
+        guard !acc.reachedLimit else { return }
+        acc.appendCollapsed(text.string)
       }
       mutating func visitInlineCode(_ code: InlineCode) {
-        guard !reachedLimit else { return }
-        appendCollapsed(code.code)
+        guard !acc.reachedLimit else { return }
+        acc.appendCollapsed(code.code)
       }
       mutating func visitCodeBlock(_ code: CodeBlock) {
-        guard !reachedLimit else { return }
-        if !output.isEmpty { pendingSpace = true }
-        appendCollapsed(code.code)
-        if !output.isEmpty { pendingSpace = true }
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
+        acc.appendCollapsed(code.code)
+        acc.markBreak()
       }
       mutating func visitSoftBreak(_ softBreak: SoftBreak) {
-        guard !reachedLimit else { return }
-        if !output.isEmpty { pendingSpace = true }
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
       }
       mutating func visitLineBreak(_ lineBreak: LineBreak) {
-        guard !reachedLimit else { return }
-        if !output.isEmpty { pendingSpace = true }
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
       }
       mutating func visitInlineHTML(_ html: InlineHTML) {
-        guard !reachedLimit else { return }
-        appendCollapsed(html.rawHTML)
+        guard !acc.reachedLimit else { return }
+        acc.appendCollapsed(html.rawHTML)
       }
       mutating func visitHTMLBlock(_ html: HTMLBlock) {
-        guard !reachedLimit else { return }
-        if !output.isEmpty { pendingSpace = true }
-        appendCollapsed(html.rawHTML)
-        if !output.isEmpty { pendingSpace = true }
+        guard !acc.reachedLimit else { return }
+        acc.markBreak()
+        acc.appendCollapsed(html.rawHTML)
+        acc.markBreak()
       }
       mutating func visitImage(_ image: Image) {
-        guard !reachedLimit else { return }
-        appendCollapsed(image.plainText)
+        guard !acc.reachedLimit else { return }
+        acc.appendCollapsed(image.plainText)
       }
     }
   #endif
@@ -1079,274 +1532,922 @@ public struct MarkdownRenderer {
 
 extension MarkdownRenderer {
   private static let maxClientDepth = 16
+  private static let maxClientBracketDepth = 64
   static let maxClientTableCells = 50_000
   static let maxClientTableBytes = 2 * 1024 * 1024
 
-  /// Lightweight CommonMark subset for Embedded / WASM (no swift-markdown).
-  /// Streaming-safe: an unclosed `` ``` `` or `~~~` fence is rendered as an open code block.
-  static func renderClient(_ markdown: String, depth: Int = 0) -> String {
-    var remainingTableCells = maxClientTableCells
-    var remainingTableBytes = maxClientTableBytes
-    return renderClient(
-      markdown,
-      depth: depth,
-      remainingTableCells: &remainingTableCells,
-      remainingTableBytes: &remainingTableBytes)
+  private enum ClientListKind {
+    case unordered(marker: UInt8)
+    case ordered(delimiter: UInt8, start: Int)
+
+    func matches(_ other: ClientListKind) -> Bool {
+      switch (self, other) {
+      case (.unordered(let a), .unordered(let b)):
+        return a == b
+      case (.ordered(let a, _), .ordered(let b, _)):
+        return a == b
+      default:
+        return false
+      }
+    }
   }
 
-  private static func renderClient(
+  private enum ClientCheckbox {
+    case none
+    case unchecked
+    case checked
+  }
+
+  private struct ClientTableCellData {
+    var text: String
+    var rawEmpty: Bool
+    var colspan: Int
+    var rowspan: Int
+  }
+
+  private enum ClientTableAlignment {
+    case none
+    case left
+    case center
+    case right
+  }
+
+  private enum ClientBlockKind {
+    case document
+    case blockquote
+    case list(kind: ClientListKind, tight: Bool)
+    case listItem(contentIndent: Int, checkbox: ClientCheckbox, startsBlank: Bool)
+    case paragraph
+    case heading(level: Int, isSetext: Bool)
+    case fencedCode(fenceByte: UInt8, fenceLength: Int, fenceIndent: Int, info: String)
+    case indentedCode
+    case thematicBreak
+    case table(
+      alignments: [ClientTableAlignment],
+      headerCells: [ClientTableCellData],
+      bodyRows: [[ClientTableCellData]],
+      usedCells: Int,
+      bufferedBytes: Int
+    )
+  }
+
+  private struct ClientBlock {
+    var kind: ClientBlockKind
+    var parent: Int
+    var children: [Int]
+    var lines: [String]
+    var open: Bool
+    var endsWithBlank: Bool
+  }
+
+  private struct ClientLineCursor {
+    let bytes: [UInt8]
+    var pos: Int = 0
+    var col: Int = 0
+    var partialTab: Int = 0
+
+    func peekIndent() -> (indent: Int, nextPos: Int, nextCol: Int, nextPartial: Int) {
+      var p = pos
+      var c = col
+      var pt = partialTab
+      var ind = 0
+      while true {
+        if pt > 0 {
+          ind += pt
+          c += pt
+          pt = 0
+        } else if p < bytes.count && bytes[p] == 0x20 {
+          p += 1
+          c += 1
+          ind += 1
+        } else if p < bytes.count && bytes[p] == 0x09 {
+          let tw = 4 - (c % 4)
+          p += 1
+          c += tw
+          ind += tw
+        } else {
+          break
+        }
+      }
+      return (ind, p, c, pt)
+    }
+
+    mutating func consumeColumns(_ cols: Int) -> Bool {
+      let savedPos = pos
+      let savedCol = col
+      let savedPartial = partialTab
+      var consumed = 0
+      while consumed < cols {
+        if partialTab > 0 {
+          partialTab -= 1
+          col += 1
+          consumed += 1
+        } else if pos < bytes.count && bytes[pos] == 0x20 {
+          pos += 1
+          col += 1
+          consumed += 1
+        } else if pos < bytes.count && bytes[pos] == 0x09 {
+          let tw = 4 - (col % 4)
+          pos += 1
+          col += 1
+          consumed += 1
+          partialTab = tw - 1
+        } else {
+          pos = savedPos
+          col = savedCol
+          partialTab = savedPartial
+          return false
+        }
+      }
+      return true
+    }
+
+    mutating func consumeUpToColumns(_ maxCols: Int) {
+      var consumed = 0
+      while consumed < maxCols {
+        if partialTab > 0 {
+          partialTab -= 1
+          col += 1
+          consumed += 1
+        } else if pos < bytes.count && bytes[pos] == 0x20 {
+          pos += 1
+          col += 1
+          consumed += 1
+        } else if pos < bytes.count && bytes[pos] == 0x09 {
+          let tw = 4 - (col % 4)
+          pos += 1
+          col += 1
+          consumed += 1
+          partialTab = tw - 1
+        } else {
+          break
+        }
+      }
+    }
+
+    func remainingString() -> String {
+      if partialTab == 0 {
+        if pos >= bytes.count { return "" }
+        return String(decoding: bytes[pos..<bytes.count], as: UTF8.self)
+      }
+      var out: [UInt8] = []
+      let tailCount = pos < bytes.count ? (bytes.count - pos) : 0
+      out.reserveCapacity(partialTab + tailCount)
+      var k = 0
+      while k < partialTab {
+        out.append(0x20)
+        k += 1
+      }
+      if pos < bytes.count {
+        out.append(contentsOf: bytes[pos..<bytes.count])
+      }
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    func isRestBlank() -> Bool {
+      var p = pos
+      while p < bytes.count {
+        if bytes[p] != 0x20 && bytes[p] != 0x09 { return false }
+        p += 1
+      }
+      return true
+    }
+  }
+
+  /// CommonMark 0.31.2 client renderer for Embedded Swift / WASM (no swift-markdown,
+  /// no Foundation). Streaming-safe: an unclosed `` ``` `` or `~~~` fence renders
+  /// as an open code block.
+  static func renderClient(
     _ markdown: String,
-    depth: Int,
-    remainingTableCells: inout Int,
-    remainingTableBytes: inout Int
+    imagePolicy: ImagePolicy = .sameOriginOnly,
+    depth: Int = 0
   ) -> String {
+    if stringIsEmpty(markdown) { return "" }
     let normalized = stringReplace(stringReplace(markdown, "\r\n", "\n"), "\r", "\n")
     let lines = stringSplit(normalized, separator: "\n")
-    var chunks: [String] = []
-    var i = 0
-    var inFence = false
-    var fenceByte: UInt8 = 0
-    var fenceLength = 0
-    var fenceIndent = 0
-    var fenceLang = ""
-    var fenceBody: [String] = []
 
-    func flushParagraph(_ buf: inout [String]) {
-      guard !buf.isEmpty else { return }
-      chunks.append("<p>")
-      for (idx, line) in buf.enumerated() {
-        if idx > 0 { chunks.append("<br>\n") }
-        chunks.append(renderInlines(line, depth: 0))
-      }
-      chunks.append("</p>\n")
-      buf = []
-    }
+    var remainingTableCells = maxClientTableCells
+    var remainingTableBytes = maxClientTableBytes
 
-    func flushFence() {
-      let code = stringJoin(fenceBody, separator: "\n")
-      let lang = stringIsEmpty(fenceLang) ? "plaintext" : fenceLang
-      chunks.append("<pre><code class=\"language-")
-      chunks.append(escapeClientAttr(lang))
-      chunks.append("\">")
-      chunks.append(escapeClientHTML(code))
-      chunks.append("</code></pre>\n")
-      inFence = false
-      fenceByte = 0
-      fenceLength = 0
-      fenceIndent = 0
-      fenceLang = ""
-      fenceBody = []
-    }
+    var nodes: [ClientBlock] = [
+      ClientBlock(
+        kind: .document,
+        parent: -1,
+        children: [],
+        lines: [],
+        open: true,
+        endsWithBlank: false
+      )
+    ]
+    var openChain: [Int] = [0]
 
-    var paragraph: [String] = []
-
-    while i < lines.count {
-      let line = lines[i]
-      let trimmed = stringTrim(line)
-
-      if inFence {
-        if isClosingFence(line, byte: fenceByte, minLength: fenceLength) {
-          flushFence()
-        } else {
-          fenceBody.append(stripLeadingSpaces(line, upTo: fenceIndent))
+    func currentContainerDepth() -> Int {
+      var d = depth
+      var k = 1
+      while k < openChain.count {
+        switch nodes[openChain[k]].kind {
+        case .blockquote, .listItem:
+          d += 1
+        default:
+          break
         }
-        i += 1
+        k += 1
+      }
+      return d
+    }
+
+    func finalizeBlock(_ idx: Int) {
+      nodes[idx].open = false
+      switch nodes[idx].kind {
+      case .list(let kind, _):
+        var tight = true
+        let items = nodes[idx].children
+        var itemPos = 0
+        while itemPos < items.count {
+          let itemIdx = items[itemPos]
+          let isLastItem = (itemPos == items.count - 1)
+          if !isLastItem && nodes[itemIdx].endsWithBlank {
+            tight = false
+            break
+          }
+          let subblocks = nodes[itemIdx].children
+          var subPos = 0
+          while subPos < subblocks.count {
+            let subIdx = subblocks[subPos]
+            let isLastSub = (subPos == subblocks.count - 1)
+            if (!isLastItem || !isLastSub) && nodes[subIdx].endsWithBlank {
+              tight = false
+              break
+            }
+            subPos += 1
+          }
+          if !tight { break }
+          itemPos += 1
+        }
+        nodes[idx].kind = .list(kind: kind, tight: tight)
+      case .indentedCode:
+        var strippedTrailingBlank = false
+        while let last = nodes[idx].lines.last, isBlankLineString(last) {
+          nodes[idx].lines.removeLast()
+          strippedTrailingBlank = true
+        }
+        if strippedTrailingBlank {
+          nodes[idx].endsWithBlank = true
+          let parentIdx = nodes[idx].parent
+          if parentIdx >= 0 {
+            nodes[parentIdx].endsWithBlank = true
+          }
+        }
+      case .table(_, _, _, let usedCells, _):
+        remainingTableCells = remainingTableCells > usedCells ? (remainingTableCells - usedCells) : 0
+      default:
+        break
+      }
+    }
+
+    func closeAfter(_ keepChainPos: Int) {
+      while openChain.count - 1 > keepChainPos {
+        let idx = openChain.removeLast()
+        finalizeBlock(idx)
+      }
+    }
+
+    func clearEndsWithBlankOnOpenChain() {
+      var k = 0
+      while k < openChain.count {
+        nodes[openChain[k]].endsWithBlank = false
+        k += 1
+      }
+    }
+
+    func appendChild(kind: ClientBlockKind, lines: [String] = [], keepOpen: Bool) -> Int {
+      let parentIdx = openChain[openChain.count - 1]
+      clearEndsWithBlankOnOpenChain()
+      let newIdx = nodes.count
+      nodes.append(
+        ClientBlock(
+          kind: kind,
+          parent: parentIdx,
+          children: [],
+          lines: lines,
+          open: keepOpen,
+          endsWithBlank: false
+        )
+      )
+      nodes[parentIdx].children.append(newIdx)
+      if keepOpen {
+        openChain.append(newIdx)
+      }
+      return newIdx
+    }
+
+    func closeOpenListsAtTip() {
+      while openChain.count > 1 {
+        let tip = openChain[openChain.count - 1]
+        if case .list = nodes[tip].kind {
+          let idx = openChain.removeLast()
+          finalizeBlock(idx)
+        } else {
+          break
+        }
+      }
+    }
+
+    func isParagraph(_ idx: Int) -> Bool {
+      if case .paragraph = nodes[idx].kind { return true }
+      return false
+    }
+
+    func isTable(_ idx: Int) -> Bool {
+      if case .table = nodes[idx].kind { return true }
+      return false
+    }
+
+    var lineIdx = 0
+    while lineIdx < lines.count {
+      let line = lines[lineIdx]
+      lineIdx += 1
+      var cursor = ClientLineCursor(bytes: Array(line.utf8))
+
+      // Phase 1: match currently-open block containers along `openChain`.
+      var matchedPos = 0
+      var lineConsumed = false
+      var chainPos = 1
+      while chainPos < openChain.count {
+        let nodeIdx = openChain[chainPos]
+        switch nodes[nodeIdx].kind {
+        case .document, .heading, .thematicBreak:
+          break
+        case .blockquote:
+          let peek = cursor.peekIndent()
+          if peek.indent <= 3 && peek.nextPos < cursor.bytes.count && cursor.bytes[peek.nextPos] == 0x3E {
+            cursor.pos = peek.nextPos + 1
+            cursor.col = peek.nextCol + 1
+            cursor.partialTab = 0
+            if cursor.pos < cursor.bytes.count
+              && (cursor.bytes[cursor.pos] == 0x20 || cursor.bytes[cursor.pos] == 0x09)
+            {
+              _ = cursor.consumeColumns(1)
+            }
+            matchedPos = chainPos
+            chainPos += 1
+            continue
+          }
+        case .list:
+          matchedPos = chainPos
+          chainPos += 1
+          continue
+        case .listItem(let contentIndent, _, let startsBlank):
+          if cursor.isRestBlank() {
+            if nodes[nodeIdx].children.isEmpty && startsBlank {
+              break
+            }
+            cursor.pos = cursor.bytes.count
+            cursor.partialTab = 0
+            matchedPos = chainPos
+            chainPos += 1
+            continue
+          } else if cursor.consumeColumns(contentIndent) {
+            matchedPos = chainPos
+            chainPos += 1
+            continue
+          }
+        case .fencedCode(let fenceByte, let fenceLength, let fenceIndent, _):
+          let peek = cursor.peekIndent()
+          if peek.indent <= 3
+            && isClosingFenceBytes(cursor.bytes, from: peek.nextPos, byte: fenceByte, minLength: fenceLength)
+          {
+            closeAfter(chainPos - 1)
+          } else {
+            cursor.consumeUpToColumns(fenceIndent)
+            nodes[nodeIdx].lines.append(cursor.remainingString())
+          }
+          lineConsumed = true
+        case .indentedCode:
+          if cursor.isRestBlank() {
+            cursor.consumeUpToColumns(4)
+            nodes[nodeIdx].lines.append(cursor.remainingString())
+            lineConsumed = true
+          } else if cursor.consumeColumns(4) {
+            nodes[nodeIdx].lines.append(cursor.remainingString())
+            lineConsumed = true
+          }
+        case .table, .paragraph:
+          break
+        }
+        break
+      }
+      if lineConsumed { continue }
+
+      let tipIdx = openChain[openChain.count - 1]
+      let tipIsPara = isParagraph(tipIdx)
+      let tipIsTbl = isTable(tipIdx)
+      let allContainersMatched =
+        (matchedPos == openChain.count - 1)
+        || (matchedPos == openChain.count - 2 && (tipIsPara || tipIsTbl))
+
+      // Blank line closes open leaf blocks and marks `endsWithBlank` for CommonMark §5.3 tightness.
+      if cursor.isRestBlank() {
+        closeAfter(matchedPos)
+        let deepest = openChain[openChain.count - 1]
+        if let lastChild = nodes[deepest].children.last {
+          nodes[lastChild].endsWithBlank = true
+        }
+        var k = 1
+        while k < openChain.count {
+          nodes[openChain[k]].endsWithBlank = true
+          k += 1
+        }
         continue
       }
 
-      if let open = parseOpeningFence(line) {
-        flushParagraph(&paragraph)
-        inFence = true
-        fenceByte = open.byte
-        fenceLength = open.length
-        fenceIndent = open.indent
-        fenceLang = open.language
-        fenceBody = []
-        i += 1
+      // Active table body-row continuation check.
+      if allContainersMatched && tipIsTbl {
+        let peek = cursor.peekIndent()
+        let remaining = cursor.remainingString()
+        var isInterrupt = false
+        if peek.indent < 4 && peek.nextPos < cursor.bytes.count {
+          let leadByte = cursor.bytes[peek.nextPos]
+          if leadByte == 0x3E || isThematicBreakBytes(cursor.bytes, from: peek.nextPos) {
+            isInterrupt = true
+          } else if let _ = parseOpeningFenceBytes(cursor.bytes, indent: peek.indent, from: peek.nextPos) {
+            isInterrupt = true
+          } else if let _ = parseATXHeadingBytes(cursor.bytes, from: peek.nextPos) {
+            isInterrupt = true
+          } else if let _ = parseClientListMarker(cursor: cursor, peek: peek, interruptingParagraph: true) {
+            isInterrupt = true
+          }
+        }
+        if !isInterrupt && stringContains(remaining, "|"),
+          let rowCells = splitClientTableRowWithRaw(remaining),
+          case .table(let alignments, let headerCells, var bodyRows, let usedCells, let bufferedBytes) =
+            nodes[tipIdx].kind
+        {
+          let colCount = alignments.count
+          var normalizedRow: [ClientTableCellData] = []
+          normalizedRow.reserveCapacity(colCount)
+          var c = 0
+          while c < colCount {
+            if c < rowCells.count {
+              normalizedRow.append(rowCells[c])
+            } else {
+              normalizedRow.append(ClientTableCellData(text: "", rawEmpty: false, colspan: 1, rowspan: 1))
+            }
+            c += 1
+          }
+          let nextCells = usedCells + colCount
+          let rowByteEst = remaining.utf8.count + colCount * 16
+          let nextBytes = bufferedBytes + rowByteEst
+          if nextCells > remainingTableCells {
+            remainingTableCells = 0
+            nodes[tipIdx].kind = .paragraph
+            nodes[tipIdx].lines.append(stripLeadingSpacesAndTabs(remaining))
+            clearEndsWithBlankOnOpenChain()
+            continue
+          }
+          if nextBytes > remainingTableBytes {
+            remainingTableBytes = 0
+            nodes[tipIdx].kind = .paragraph
+            nodes[tipIdx].lines.append(stripLeadingSpacesAndTabs(remaining))
+            clearEndsWithBlankOnOpenChain()
+            continue
+          }
+          bodyRows.append(normalizedRow)
+          nodes[tipIdx].kind = .table(
+            alignments: alignments,
+            headerCells: headerCells,
+            bodyRows: bodyRows,
+            usedCells: nextCells,
+            bufferedBytes: nextBytes
+          )
+          nodes[tipIdx].lines.append(remaining)
+          clearEndsWithBlankOnOpenChain()
+          continue
+        } else {
+          closeAfter(matchedPos)
+        }
+      }
+
+      // Setext heading underline (CommonMark §4.3: resolves before thematic breaks,
+      // never on lazy continuation lines, never when indented >= 4 columns).
+      if allContainersMatched && tipIsPara {
+        let peek = cursor.peekIndent()
+        if peek.indent < 4, let setextLevel = parseSetextUnderlineBytes(cursor.bytes, from: peek.nextPos) {
+          nodes[tipIdx].kind = .heading(level: setextLevel, isSetext: true)
+          closeAfter(matchedPos)
+          continue
+        }
+      }
+
+      // GFM table header + separator upgrade (when single-line open paragraph is followed by delimiter row).
+      if allContainersMatched && tipIsPara && nodes[tipIdx].lines.count == 1
+        && remainingTableCells > 0 && remainingTableBytes > 0
+      {
+        let peek = cursor.peekIndent()
+        if peek.indent < 4 {
+          let headerLine = nodes[tipIdx].lines[0]
+          let sepLine = cursor.remainingString()
+          if stringContains(headerLine, "|") && stringContains(sepLine, "|"),
+            let headerCells = splitClientTableRowWithRaw(headerLine),
+            let alignments = parseClientTableAlignments(sepLine),
+            headerCells.count == alignments.count,
+            !headerCells.isEmpty
+          {
+            let colCount = headerCells.count
+            let headerBytes = headerLine.utf8.count + colCount * 16 + 64
+            if colCount > remainingTableCells {
+              remainingTableCells = 0
+            } else if headerBytes > remainingTableBytes {
+              remainingTableBytes = 0
+            } else {
+              nodes[tipIdx].kind = .table(
+                alignments: alignments,
+                headerCells: headerCells,
+                bodyRows: [],
+                usedCells: colCount,
+                bufferedBytes: headerBytes
+              )
+              nodes[tipIdx].lines.append(sepLine)
+              clearEndsWithBlankOnOpenChain()
+              continue
+            }
+          }
+        }
+      }
+
+      // Phase 2: peel new block containers and leaf openers.
+      var closedUnmatched = false
+      var currentTipIsPara = tipIsPara
+      var handledLine = false
+
+      func ensureUnmatchedClosed() {
+        if !closedUnmatched {
+          closeAfter(matchedPos)
+          closedUnmatched = true
+          currentTipIsPara = false
+        }
+      }
+
+      while !cursor.isRestBlank() {
+        let peek = cursor.peekIndent()
+        let indented = peek.indent >= 4
+        if indented { break }
+
+        let b = cursor.bytes[peek.nextPos]
+
+        // 1. Blockquote (`>`)
+        if b == 0x3E && currentContainerDepth() < maxClientDepth {
+          ensureUnmatchedClosed()
+          closeOpenListsAtTip()
+          cursor.pos = peek.nextPos + 1
+          cursor.col = peek.nextCol + 1
+          cursor.partialTab = 0
+          if cursor.pos < cursor.bytes.count
+            && (cursor.bytes[cursor.pos] == 0x20 || cursor.bytes[cursor.pos] == 0x09)
+          {
+            _ = cursor.consumeColumns(1)
+          }
+          _ = appendChild(kind: .blockquote, keepOpen: true)
+          continue
+        }
+
+        // 2. ATX heading (`#`..`######` + space/tab/EOL, optional closing `#`s, `F32`)
+        if b == 0x23, let atx = parseATXHeadingBytes(cursor.bytes, from: peek.nextPos) {
+          ensureUnmatchedClosed()
+          closeOpenListsAtTip()
+          _ = appendChild(kind: .heading(level: atx.level, isSetext: false), lines: [atx.rawText], keepOpen: false)
+          handledLine = true
+          break
+        }
+
+        // 3. Fenced code block (```` ``` ```` or `~~~`)
+        if (b == 0x60 || b == 0x7E),
+          let fence = parseOpeningFenceBytes(cursor.bytes, indent: peek.indent, from: peek.nextPos)
+        {
+          ensureUnmatchedClosed()
+          closeOpenListsAtTip()
+          _ = appendChild(
+            kind: .fencedCode(
+              fenceByte: fence.byte,
+              fenceLength: fence.length,
+              fenceIndent: fence.indent,
+              info: fence.language
+            ),
+            keepOpen: true
+          )
+          handledLine = true
+          break
+        }
+
+        // 4. Thematic break (`---`, `***`, `___`) takes precedence over list items.
+        if (b == 0x2D || b == 0x2A || b == 0x5F) && isThematicBreakBytes(cursor.bytes, from: peek.nextPos) {
+          ensureUnmatchedClosed()
+          closeOpenListsAtTip()
+          _ = appendChild(kind: .thematicBreak, keepOpen: false)
+          handledLine = true
+          break
+        }
+
+        // 5. List item (`-`, `*`, `+`, or `1-9 digits + '.' / ')'`, `F33` + `F37`)
+        if currentContainerDepth() < maxClientDepth,
+          let listMarker = parseClientListMarker(
+            cursor: cursor,
+            peek: peek,
+            interruptingParagraph: !closedUnmatched && allContainersMatched && tipIsPara
+          )
+        {
+          ensureUnmatchedClosed()
+          // Reuse open `.list` at tip iff marker family/delimiter matches; close mismatched lists.
+          var reuseList = false
+          while openChain.count > 1 {
+            let curTip = openChain[openChain.count - 1]
+            if case .list(let existingKind, _) = nodes[curTip].kind {
+              if existingKind.matches(listMarker.kind) {
+                reuseList = true
+                break
+              } else {
+                let popped = openChain.removeLast()
+                finalizeBlock(popped)
+              }
+            } else {
+              break
+            }
+          }
+          if !reuseList {
+            _ = appendChild(kind: .list(kind: listMarker.kind, tight: true), keepOpen: true)
+          }
+          cursor = listMarker.afterCursor
+          let startsBlank = cursor.isRestBlank()
+          var checkbox: ClientCheckbox = .none
+          if !startsBlank, let parsedCB = consumeTaskListCheckbox(&cursor) {
+            checkbox = parsedCB
+          }
+          _ = appendChild(
+            kind: .listItem(
+              contentIndent: listMarker.contentIndent,
+              checkbox: checkbox,
+              startsBlank: startsBlank
+            ),
+            keepOpen: true
+          )
+          continue
+        }
+
+        break
+      }
+
+      if handledLine { continue }
+
+      // Remaining content on this line after peeling any containers.
+      if cursor.isRestBlank() {
         continue
       }
 
-      if stringIsEmpty(trimmed) {
-        flushParagraph(&paragraph)
-        i += 1
+      let finalPeek = cursor.peekIndent()
+      if finalPeek.indent >= 4 && !currentTipIsPara {
+        // CommonMark §4.4 indented code block (cannot interrupt an open paragraph).
+        ensureUnmatchedClosed()
+        closeOpenListsAtTip()
+        _ = cursor.consumeColumns(4)
+        _ = appendChild(kind: .indentedCode, lines: [cursor.remainingString()], keepOpen: true)
         continue
       }
 
-      if let heading = parseHeading(trimmed) {
-        flushParagraph(&paragraph)
-        let level = min(heading.level + 1, 6)
+      if currentTipIsPara {
+        // Paragraph continuation (including eligible lazy blockquote/list continuations, `F34`).
+        nodes[tipIdx].lines.append(stripLeadingSpacesAndTabs(cursor.remainingString()))
+        clearEndsWithBlankOnOpenChain()
+        continue
+      }
+
+      ensureUnmatchedClosed()
+      closeOpenListsAtTip()
+      _ = appendChild(
+        kind: .paragraph,
+        lines: [stripLeadingSpacesAndTabs(cursor.remainingString())],
+        keepOpen: true
+      )
+    }
+
+    // Finalize all remaining open blocks (including streaming unclosed fences and list tightness).
+    closeAfter(0)
+    finalizeBlock(0)
+
+    // Phase 3: render block tree to HTML (100% WASI-safe).
+    var chunks: [String] = []
+
+    func emitCheckboxHTML(_ checkbox: ClientCheckbox, trailingSpace: Bool) {
+      switch checkbox {
+      case .none:
+        return
+      case .checked:
+        chunks.append("<input type=\"checkbox\" disabled checked>")
+      case .unchecked:
+        chunks.append("<input type=\"checkbox\" disabled>")
+      }
+      if trailingSpace {
+        chunks.append(" ")
+      }
+    }
+
+    func renderNode(_ idx: Int, inTightList: Bool, pendingCheckbox: ClientCheckbox) {
+      let node = nodes[idx]
+      switch node.kind {
+      case .document:
+        for childIdx in node.children {
+          renderNode(childIdx, inTightList: false, pendingCheckbox: .none)
+        }
+      case .blockquote:
+        chunks.append("<blockquote>\n")
+        for childIdx in node.children {
+          renderNode(childIdx, inTightList: false, pendingCheckbox: .none)
+        }
+        chunks.append("</blockquote>\n")
+      case .list(let kind, let tight):
+        switch kind {
+        case .unordered:
+          chunks.append("<ul>\n")
+        case .ordered(_, let start):
+          if start != 1 {
+            chunks.append("<ol start=\"")
+            chunks.append(intToString(start))
+            chunks.append("\">\n")
+          } else {
+            chunks.append("<ol>\n")
+          }
+        }
+        for itemIdx in node.children {
+          renderNode(itemIdx, inTightList: tight, pendingCheckbox: .none)
+        }
+        switch kind {
+        case .unordered:
+          chunks.append("</ul>\n")
+        case .ordered:
+          chunks.append("</ol>\n")
+        }
+      case .listItem(_, let checkbox, _):
+        chunks.append("<li>")
+        var cbForFirstPara: ClientCheckbox = .none
+        if case .none = checkbox {
+          // no checkbox
+        } else if let firstChild = node.children.first, isParagraph(firstChild) {
+          cbForFirstPara = checkbox
+        } else {
+          emitCheckboxHTML(checkbox, trailingSpace: !node.children.isEmpty)
+        }
+        var childPos = 0
+        while childPos < node.children.count {
+          let childIdx = node.children[childPos]
+          let cb = childPos == 0 ? cbForFirstPara : .none
+          let hasNextSibling = (childPos + 1 < node.children.count)
+          if isParagraph(childIdx) && inTightList {
+            let joined = joinParagraphLines(nodes[childIdx].lines)
+            let rendered = renderClientInlines(
+              joined,
+              imagePolicy: imagePolicy,
+              allowStandaloneFigure: true,
+              checkboxPrefix: cb,
+              wrapInParagraph: false
+            )
+            chunks.append(rendered)
+            if hasNextSibling {
+              let renderedBytes = Array(rendered.utf8)
+              if renderedBytes.isEmpty || renderedBytes[renderedBytes.count - 1] != 0x0A {
+                chunks.append("\n")
+              }
+            }
+          } else {
+            renderNode(childIdx, inTightList: false, pendingCheckbox: cb)
+          }
+          childPos += 1
+        }
+        chunks.append("</li>\n")
+      case .paragraph:
+        let joined = joinParagraphLines(node.lines)
+        chunks.append(
+          renderClientInlines(
+            joined,
+            imagePolicy: imagePolicy,
+            allowStandaloneFigure: true,
+            checkboxPrefix: pendingCheckbox,
+            wrapInParagraph: true
+          )
+        )
+      case .heading(let rawLevel, let isSetext):
+        let level = min(rawLevel + 1, 6)
         let lvlStr = intToString(level)
+        let rawContent = isSetext ? joinParagraphLines(node.lines) : (node.lines.first ?? "")
+        let extracted = extractHeadingID(rawContent)
         chunks.append("<h")
         chunks.append(lvlStr)
-        if let id = heading.id {
+        if let id = extracted.id {
           chunks.append(" id=\"")
           chunks.append(escapeClientAttr(id))
           chunks.append("\"")
         }
         chunks.append(">")
-        chunks.append(renderInlines(heading.text, depth: 0))
+        chunks.append(
+          renderClientInlines(
+            extracted.text,
+            imagePolicy: imagePolicy,
+            allowStandaloneFigure: false
+          )
+        )
         chunks.append("</h")
         chunks.append(lvlStr)
         chunks.append(">\n")
-        i += 1
-        continue
-      }
-
-      if depth < maxClientDepth, startsBlockquote(line) {
-        flushParagraph(&paragraph)
-        var quotedLines: [String] = []
-        while i < lines.count {
-          guard let stripped = stripBlockquotePrefix(lines[i]) else { break }
-          quotedLines.append(stripped)
-          i += 1
-        }
-        let inner = renderClient(
-          stringJoin(quotedLines, separator: "\n"),
-          depth: depth + 1,
-          remainingTableCells: &remainingTableCells,
-          remainingTableBytes: &remainingTableBytes)
-        chunks.append("<blockquote>\n")
-        chunks.append(inner)
-        chunks.append("\n</blockquote>\n")
-        continue
-      }
-
-      if let table = parseClientTable(
-        lines: lines,
-        start: i,
-        remainingTableCells: &remainingTableCells,
-        remainingTableBytes: &remainingTableBytes)
-      {
-        flushParagraph(&paragraph)
-        chunks.append(table.html)
-        i = table.nextIndex
-        continue
-      }
-
-      if isThematicBreak(line) {
-        flushParagraph(&paragraph)
+      case .fencedCode(_, _, _, let info):
+        let code = stringJoin(node.lines, separator: "\n")
+        let lang = stringIsEmpty(info) ? "plaintext" : info
+        chunks.append("<pre><code class=\"language-")
+        chunks.append(escapeClientAttr(lang))
+        chunks.append("\">")
+        chunks.append(escapeClientHTML(code))
+        chunks.append("</code></pre>\n")
+      case .indentedCode:
+        var startLine = 0
+        var endLine = node.lines.count
+        while startLine < endLine && isBlankLineString(node.lines[startLine]) { startLine += 1 }
+        while endLine > startLine && isBlankLineString(node.lines[endLine - 1]) { endLine -= 1 }
+        let sliceLines = startLine < endLine ? Array(node.lines[startLine..<endLine]) : []
+        let code = stringJoin(sliceLines, separator: "\n")
+        chunks.append("<pre><code class=\"language-plaintext\">")
+        chunks.append(escapeClientHTML(code))
+        chunks.append("</code></pre>\n")
+      case .thematicBreak:
         chunks.append("<hr>\n")
-        i += 1
-        continue
-      }
-
-      if stringStartsWith(trimmed, "- ") || stringStartsWith(trimmed, "* ") || stringStartsWith(trimmed, "+ ") {
-        flushParagraph(&paragraph)
-        chunks.append("<ul>\n")
-        while i < lines.count {
-          let itemLine = stringTrim(lines[i])
-          if isThematicBreak(lines[i]) { break }
-          if stringStartsWith(itemLine, "- ") || stringStartsWith(itemLine, "* ") || stringStartsWith(itemLine, "+ ") {
-            let text = stringSubstring(itemLine, from: 2)
-            chunks.append("<li>")
-            chunks.append(renderInlines(text, depth: 0))
-            chunks.append("</li>\n")
-            i += 1
-          } else {
-            break
-          }
-        }
-        chunks.append("</ul>\n")
-        continue
-      }
-
-      if let firstItem = parseOrderedListItem(trimmed) {
-        flushParagraph(&paragraph)
-        if firstItem.start != 1 {
-          chunks.append("<ol start=\"")
-          chunks.append(intToString(firstItem.start))
-          chunks.append("\">\n")
+      case .table(let alignments, let rawHeaderCells, let rawBodyRows, _, _):
+        if let tableHTML = renderClientTableHTML(
+          alignments: alignments,
+          headerCells: rawHeaderCells,
+          bodyRows: rawBodyRows,
+          imagePolicy: imagePolicy,
+          remainingTableBytes: &remainingTableBytes
+        ) {
+          chunks.append(tableHTML)
         } else {
-          chunks.append("<ol>\n")
+          // Byte budget exceeded during HTML emission: fall back cleanly to paragraph text.
+          let joined = joinParagraphLines(node.lines)
+          chunks.append(
+            renderClientInlines(
+              joined,
+              imagePolicy: imagePolicy,
+              allowStandaloneFigure: false,
+              wrapInParagraph: true
+            )
+          )
         }
-        var text = firstItem.text
-        while true {
-          chunks.append("<li>")
-          chunks.append(renderInlines(text, depth: 0))
-          chunks.append("</li>\n")
-          i += 1
-          guard i < lines.count else { break }
-          let next = stringTrim(lines[i])
-          guard let more = parseOrderedListItem(next) else { break }
-          text = more.text
-        }
-        chunks.append("</ol>\n")
-        continue
       }
-
-      paragraph.append(line)
-      i += 1
     }
 
-    if inFence {
-      // Streaming: still emit the open fence body as a code block.
-      flushFence()
-    }
-    flushParagraph(&paragraph)
+    renderNode(0, inTightList: false, pendingCheckbox: .none)
     return stringTrim(stringJoin(chunks, separator: ""))
   }
 
-  private static func stripLeadingSpaces(_ line: String, upTo maxSpaces: Int) -> String {
-    guard maxSpaces > 0 else { return line }
-    let utf8 = Array(line.utf8)
-    var removed = 0
-    while removed < maxSpaces && removed < utf8.count && utf8[removed] == 32 {
-      removed += 1
+  private static func isBlankLineString(_ s: String) -> Bool {
+    for b in s.utf8 {
+      if b != 0x20 && b != 0x09 { return false }
     }
-    if removed < maxSpaces && removed < utf8.count && utf8[removed] == 9 {
-      // CommonMark §2.2 & §4.5: a tab encountered while stripping up to
-      // `maxSpaces` (1–3) columns of fence indentation partially expands at
-      // tab stop 4, emitting the remaining spaces after the stripped prefix.
-      let tabWidth = 4 - (removed % 4)
-      let remaining = maxSpaces - removed
-      let leftover = tabWidth > remaining ? (tabWidth - remaining) : 0
-      var out: [UInt8] = []
-      out.reserveCapacity(leftover + (utf8.count - removed - 1))
-      var s = 0
-      while s < leftover {
-        out.append(32)
-        s += 1
-      }
-      var k = removed + 1
-      while k < utf8.count {
-        out.append(utf8[k])
-        k += 1
-      }
-      return String(decoding: out, as: UTF8.self)
+    return true
+  }
+
+  private static func stripLeadingSpacesAndTabs(_ s: String) -> String {
+    let bytes = Array(s.utf8)
+    var start = 0
+    while start < bytes.count && (bytes[start] == 0x20 || bytes[start] == 0x09) {
+      start += 1
     }
-    guard removed > 0 else { return line }
-    return String(decoding: utf8[removed..<utf8.count], as: UTF8.self)
+    if start == 0 { return s }
+    return String(decoding: bytes[start..<bytes.count], as: UTF8.self)
   }
 
-  private static func startsBlockquote(_ line: String) -> Bool {
-    let utf8 = Array(line.utf8)
-    var lead = 0
-    while lead < utf8.count && lead < 3 && utf8[lead] == 32 { lead += 1 }
-    return lead < utf8.count && utf8[lead] == 62 /* '>' */
+  private static func stripTrailingSpacesAndTabs(_ s: String) -> String {
+    let bytes = Array(s.utf8)
+    var end = bytes.count
+    while end > 0 && (bytes[end - 1] == 0x20 || bytes[end - 1] == 0x09) {
+      end -= 1
+    }
+    if end == bytes.count { return s }
+    return String(decoding: bytes[0..<end], as: UTF8.self)
   }
 
-  private static func stripBlockquotePrefix(_ line: String) -> String? {
-    let utf8 = Array(line.utf8)
-    var lead = 0
-    while lead < utf8.count && lead < 3 && utf8[lead] == 32 { lead += 1 }
-    guard lead < utf8.count, utf8[lead] == 62 /* '>' */ else { return nil }
-    var after = lead + 1
-    if after < utf8.count && utf8[after] == 32 { after += 1 }
-    return String(decoding: utf8[after..<utf8.count], as: UTF8.self)
+  private static func joinParagraphLines(_ lines: [String]) -> String {
+    if lines.isEmpty { return "" }
+    var adjusted = lines
+    adjusted[adjusted.count - 1] = stripTrailingSpacesAndTabs(adjusted[adjusted.count - 1])
+    return stringJoin(adjusted, separator: "\n")
   }
 
-  private static func isThematicBreak(_ line: String) -> Bool {
-    let utf8 = Array(line.utf8)
-    var idx = 0
-    while idx < utf8.count && idx < 3 && utf8[idx] == 32 { idx += 1 }
-    guard idx < utf8.count else { return false }
-    let marker = utf8[idx]
+  private static func isThematicBreakBytes(_ bytes: [UInt8], from start: Int) -> Bool {
+    guard start < bytes.count else { return false }
+    let marker = bytes[start]
     guard marker == 45 /* '-' */ || marker == 42 /* '*' */ || marker == 95 /* '_' */ else {
       return false
     }
     var count = 0
-    while idx < utf8.count {
-      let b = utf8[idx]
+    var idx = start
+    while idx < bytes.count {
+      let b = bytes[idx]
       if b == marker {
         count += 1
       } else if b != 32 && b != 9 {
@@ -1357,34 +2458,211 @@ extension MarkdownRenderer {
     return count >= 3
   }
 
-  private static func parseOpeningFence(_ line: String) -> (byte: UInt8, length: Int, indent: Int, language: String)? {
-    let utf8 = Array(line.utf8)
-    var indent = 0
-    while indent < utf8.count && indent < 3 && utf8[indent] == 32 { indent += 1 }
-    guard indent < utf8.count, utf8[indent] == 96 || utf8[indent] == 126 else { return nil }
-    let marker = utf8[indent]
-    var run = 0
-    while indent + run < utf8.count, utf8[indent + run] == marker { run += 1 }
-    guard run >= 3 else { return nil }
-    let infoStart = indent + run
-    if marker == 96 {
-      for j in infoStart..<utf8.count where utf8[j] == 96 { return nil }
+  private static func parseSetextUnderlineBytes(_ bytes: [UInt8], from start: Int) -> Int? {
+    guard start < bytes.count else { return nil }
+    let ch = bytes[start]
+    guard ch == 61 /* '=' */ || ch == 45 /* '-' */ else { return nil }
+    var p = start
+    while p < bytes.count && bytes[p] == ch { p += 1 }
+    while p < bytes.count {
+      if bytes[p] != 32 && bytes[p] != 9 { return nil }
+      p += 1
     }
-    let lang = stringTrim(String(decoding: utf8[infoStart..<utf8.count], as: UTF8.self))
+    return ch == 61 ? 1 : 2
+  }
+
+  private static func parseATXHeadingBytes(_ bytes: [UInt8], from start: Int) -> (level: Int, rawText: String)? {
+    var level = 0
+    while start + level < bytes.count && bytes[start + level] == 35 /* '#' */ && level < 6 {
+      level += 1
+    }
+    guard level > 0 else { return nil }
+    var pos = start + level
+    if pos < bytes.count && bytes[pos] != 32 && bytes[pos] != 9 {
+      return nil
+    }
+    while pos < bytes.count && (bytes[pos] == 32 || bytes[pos] == 9) { pos += 1 }
+    var end = bytes.count
+    while end > pos && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
+    // CommonMark §4.2 optional closing `#` sequence preceded by space/tab or start of content.
+    if end > pos && bytes[end - 1] == 35 /* '#' */ {
+      var hashStart = end
+      while hashStart > pos && bytes[hashStart - 1] == 35 { hashStart -= 1 }
+      if hashStart == pos || bytes[hashStart - 1] == 32 || bytes[hashStart - 1] == 9 {
+        end = hashStart
+        while end > pos && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
+      }
+    }
+    let rawText = pos < end ? String(decoding: bytes[pos..<end], as: UTF8.self) : ""
+    return (level, rawText)
+  }
+
+  private static func parseOpeningFenceBytes(
+    _ bytes: [UInt8],
+    indent: Int,
+    from start: Int
+  ) -> (byte: UInt8, length: Int, indent: Int, language: String)? {
+    guard start < bytes.count, bytes[start] == 96 || bytes[start] == 126 else { return nil }
+    let marker = bytes[start]
+    var run = 0
+    while start + run < bytes.count && bytes[start + run] == marker { run += 1 }
+    guard run >= 3 else { return nil }
+    let infoStart = start + run
+    if marker == 96 {
+      var j = infoStart
+      while j < bytes.count {
+        if bytes[j] == 96 { return nil }
+        j += 1
+      }
+    }
+    let rawLang = stringTrim(String(decoding: bytes[infoStart..<bytes.count], as: UTF8.self))
+    let lang = unescapeMarkdownText(Array(rawLang.utf8))
     return (marker, run, indent, lang)
   }
 
-  private static func isClosingFence(_ line: String, byte: UInt8, minLength: Int) -> Bool {
-    let utf8 = Array(line.utf8)
-    var idx = 0
-    while idx < utf8.count && idx < 3 && utf8[idx] == 32 { idx += 1 }
+  private static func isClosingFenceBytes(
+    _ bytes: [UInt8],
+    from start: Int,
+    byte: UInt8,
+    minLength: Int
+  ) -> Bool {
     var run = 0
-    while idx + run < utf8.count, utf8[idx + run] == byte { run += 1 }
+    while start + run < bytes.count && bytes[start + run] == byte { run += 1 }
     guard run >= minLength else { return false }
-    for j in (idx + run)..<utf8.count {
-      if utf8[j] != 32 && utf8[j] != 9 { return false }
+    var j = start + run
+    while j < bytes.count {
+      if bytes[j] != 32 && bytes[j] != 9 { return false }
+      j += 1
     }
     return true
+  }
+
+  private static func parseClientListMarker(
+    cursor: ClientLineCursor,
+    peek: (indent: Int, nextPos: Int, nextCol: Int, nextPartial: Int),
+    interruptingParagraph: Bool
+  ) -> (kind: ClientListKind, contentIndent: Int, afterCursor: ClientLineCursor)? {
+    let bytes = cursor.bytes
+    let p = peek.nextPos
+    guard p < bytes.count else { return nil }
+    let b = bytes[p]
+
+    let kind: ClientListKind
+    let markerEnd: Int
+    if b == 45 /* '-' */ || b == 42 /* '*' */ || b == 43 /* '+' */ {
+      markerEnd = p + 1
+      guard markerEnd == bytes.count || bytes[markerEnd] == 32 || bytes[markerEnd] == 9 else {
+        return nil
+      }
+      kind = .unordered(marker: b)
+    } else if b >= 48 && b <= 57 {
+      var dEnd = p
+      var number = 0
+      while dEnd < bytes.count && bytes[dEnd] >= 48 && bytes[dEnd] <= 57 {
+        if dEnd - p >= 9 { return nil }
+        number = number * 10 + Int(bytes[dEnd] - 48)
+        dEnd += 1
+      }
+      guard dEnd < bytes.count, bytes[dEnd] == 46 /* '.' */ || bytes[dEnd] == 41 /* ')' */ else {
+        return nil
+      }
+      markerEnd = dEnd + 1
+      guard markerEnd == bytes.count || bytes[markerEnd] == 32 || bytes[markerEnd] == 9 else {
+        return nil
+      }
+      if interruptingParagraph && number != 1 {
+        // CommonMark §5.2: only an ordered list starting with 1 may interrupt a paragraph (`F33`).
+        return nil
+      }
+      kind = .ordered(delimiter: bytes[dEnd], start: number)
+    } else {
+      return nil
+    }
+
+    let markerWidth = markerEnd - p
+    var after = cursor
+    after.pos = markerEnd
+    after.col = peek.nextCol + markerWidth
+    after.partialTab = 0
+
+    let restBlank = after.isRestBlank()
+    if interruptingParagraph && restBlank {
+      // CommonMark §5.2: an empty list item cannot interrupt a paragraph.
+      return nil
+    }
+
+    let savedAfter = after
+    var postSpaces = 0
+    while postSpaces < 5 {
+      if after.partialTab > 0 {
+        after.partialTab -= 1
+        after.col += 1
+        postSpaces += 1
+      } else if after.pos < bytes.count && bytes[after.pos] == 32 {
+        after.pos += 1
+        after.col += 1
+        postSpaces += 1
+      } else if after.pos < bytes.count && bytes[after.pos] == 9 {
+        let tw = 4 - (after.col % 4)
+        after.pos += 1
+        after.col += 1
+        postSpaces += 1
+        after.partialTab = tw - 1
+      } else {
+        break
+      }
+    }
+
+    let effectivePostSpaces: Int
+    if restBlank || postSpaces == 0 || postSpaces >= 5 {
+      // CommonMark §5.2: blank item or >= 5 post-marker spaces advances 1 column.
+      after = savedAfter
+      if !restBlank {
+        _ = after.consumeColumns(1)
+      }
+      effectivePostSpaces = 1
+    } else {
+      effectivePostSpaces = postSpaces
+    }
+
+    let contentIndent = peek.indent + markerWidth + effectivePostSpaces
+    return (kind, contentIndent, after)
+  }
+
+  /// Consumes a GFM task-list marker (`[ ] `, `[x] `, `[X] `) at the start of a
+  /// list item's opening line (`F37`).
+  private static func consumeTaskListCheckbox(_ cursor: inout ClientLineCursor) -> ClientCheckbox? {
+    let peek = cursor.peekIndent()
+    guard peek.indent < 4 else { return nil }
+    let bytes = cursor.bytes
+    let p = peek.nextPos
+    guard p + 3 < bytes.count,
+      bytes[p] == 91 /* '[' */,
+      bytes[p + 2] == 93 /* ']' */
+    else { return nil }
+    let mid = bytes[p + 1]
+    let checkbox: ClientCheckbox
+    if mid == 32 {
+      checkbox = .unchecked
+    } else if mid == 120 /* 'x' */ || mid == 88 /* 'X' */ {
+      checkbox = .checked
+    } else {
+      return nil
+    }
+    let afterBracket = bytes[p + 3]
+    guard afterBracket == 32 || afterBracket == 9 || afterBracket == 11 || afterBracket == 12 else {
+      return nil
+    }
+    var nextPos = p + 3
+    while nextPos < bytes.count
+      && (bytes[nextPos] == 32 || bytes[nextPos] == 9 || bytes[nextPos] == 11 || bytes[nextPos] == 12)
+    {
+      nextPos += 1
+    }
+    cursor.pos = nextPos
+    cursor.col = peek.nextCol + (nextPos - p)
+    cursor.partialTab = 0
+    return checkbox
   }
 
   /// Pre-indexed map of maximal backtick runs in a UTF-8 byte slice so code-span
@@ -1428,8 +2706,25 @@ extension MarkdownRenderer {
   private enum ClientInlinePiece {
     case text(Int, Int)
     case code(Int, Int)
-    case raw(String)
+    case literalBytes([UInt8])
+    case lineBreak
+    case link(html: String, plainText: String)
+    case image(src: String, alt: String, title: String?)
+    case video(src: String, caption: String, title: String?)
     case delim(Int)
+  }
+
+  private enum ClientBracketKind {
+    case link
+    case image
+    case video
+  }
+
+  private struct ClientBracketEntry {
+    let kind: ClientBracketKind
+    let pieceIndex: Int
+    let delimIndex: Int
+    var active: Bool
   }
 
   private struct ClientDelimNode {
@@ -1444,11 +2739,41 @@ extension MarkdownRenderer {
     var next: Int
   }
 
+  /// Splits `"Description | Attribution"` on the first `|` using pure UTF-8 byte
+  /// scanning (WASI-safe, shared across SERVER and CLIENT image/video figures).
+  static func splitMediaCaption(_ rawText: String) -> (description: String, attribution: String?) {
+    let bytes = Array(rawText.utf8)
+    var pipeIdx = -1
+    var i = 0
+    while i < bytes.count {
+      if bytes[i] == 124 /* '|' */ {
+        pipeIdx = i
+        break
+      }
+      i += 1
+    }
+    if pipeIdx < 0 {
+      return (stringTrim(rawText), nil)
+    }
+    let desc = stringTrim(String(decoding: bytes[0..<pipeIdx], as: UTF8.self))
+    let attr = stringTrim(String(decoding: bytes[(pipeIdx + 1)..<bytes.count], as: UTF8.self))
+    return (desc, stringIsEmpty(attr) ? nil : attr)
+  }
+
   private static func extractHeadingID(_ text: String) -> (text: String, id: String?) {
     let bytes = Array(text.utf8)
     var end = bytes.count
     while end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
     guard end >= 4, bytes[end - 1] == 125 /* '}' */ else { return (text, nil) }
+    // Escaped closing brace (`\}`) is literal text, not a heading identifier (`F36`).
+    var closeBackslashes = 0
+    var cb = end - 2
+    while cb >= 0 && bytes[cb] == 92 {
+      closeBackslashes += 1
+      cb -= 1
+    }
+    if closeBackslashes % 2 == 1 { return (text, nil) }
+
     var backticks: BacktickIndex? = nil
     func closingBacktick(after minPos: Int, length: Int) -> Int? {
       if let existing = backticks {
@@ -1492,7 +2817,9 @@ extension MarkdownRenderer {
         let id = stringTrim(String(decoding: bytes[(open + 2)..<(end - 1)], as: UTF8.self))
         guard !stringIsEmpty(id) else { return (text, nil) }
         var textEnd = open
-        while textEnd > 0 && (bytes[textEnd - 1] == 32 || bytes[textEnd - 1] == 9) {
+        while textEnd > 0
+          && (bytes[textEnd - 1] == 32 || bytes[textEnd - 1] == 9 || bytes[textEnd - 1] == 10)
+        {
           textEnd -= 1
         }
         let stripped = String(decoding: bytes[0..<textEnd], as: UTF8.self)
@@ -1503,240 +2830,267 @@ extension MarkdownRenderer {
     return (text, nil)
   }
 
-  private static func parseHeading(_ line: String) -> (level: Int, text: String, id: String?)? {
-    var level = 0
-    let utf8 = Array(line.utf8)
-    while level < utf8.count, utf8[level] == 35 /* # */, level < 6 {
-      level += 1
+  private static func splitClientTableRowWithRaw(_ line: String) -> [ClientTableCellData]? {
+    let bytes = Array(stringTrim(line).utf8)
+    guard !bytes.isEmpty else { return nil }
+    var start = 0
+    var end = bytes.count
+    var sawPipe = false
+    if bytes[0] == 124 {
+      sawPipe = true
+      start = 1
     }
-    guard level > 0, level < utf8.count, utf8[level] == 32 else { return nil }
-    let rawText = stringTrim(stringSubstring(line, from: level + 1))
-    let extracted = extractHeadingID(rawText)
-    return (level, extracted.text, extracted.id)
-  }
-
-  /// `7. item` → `(7, "item")`. Marker is 1–9 digits, then `. `.
-  private static func parseOrderedListItem(_ line: String) -> (start: Int, text: String)? {
-    let utf8 = Array(line.utf8)
-    var i = 0
-    var number = 0
-    while i < utf8.count, utf8[i] >= 48, utf8[i] <= 57 {
-      guard i < 9 else { return nil }
-      number = number * 10 + Int(utf8[i] - 48)
+    if end > start, bytes[end - 1] == 124 {
+      var backslashes = 0
+      var k = end - 2
+      while k >= start, bytes[k] == 92 {
+        backslashes += 1
+        k -= 1
+      }
+      if backslashes % 2 == 0 {
+        sawPipe = true
+        end -= 1
+      }
+    }
+    var backticks: BacktickIndex? = nil
+    func closingBacktick(after minPos: Int, length: Int) -> Int? {
+      if let existing = backticks {
+        return existing.closingRun(after: minPos, length: length)
+      }
+      let built = BacktickIndex(bytes: bytes, start: start, end: end)
+      backticks = built
+      return built.closingRun(after: minPos, length: length)
+    }
+    var cells: [ClientTableCellData] = []
+    var cellStart = start
+    var i = start
+    while i < end {
+      let b = bytes[i]
+      if b == 92, i + 1 < end {
+        i += 2
+        continue
+      }
+      if b == 96 {
+        var run = 1
+        while i + run < end, bytes[i + run] == 96 { run += 1 }
+        if let closing = closingBacktick(after: i + run, length: run) {
+          i = closing + run
+        } else {
+          i += run
+        }
+        continue
+      }
+      if b == 124 {
+        sawPipe = true
+        let rawEmpty = (cellStart == i)
+        let text = rawEmpty ? "" : stringTrim(String(decoding: bytes[cellStart..<i], as: UTF8.self))
+        cells.append(ClientTableCellData(text: text, rawEmpty: rawEmpty, colspan: 1, rowspan: 1))
+        cellStart = i + 1
+      }
       i += 1
     }
-    guard i > 0, i + 1 < utf8.count, utf8[i] == 46, utf8[i + 1] == 32 else { return nil }
-    return (number, stringSubstring(line, from: i + 2))
+    guard sawPipe else { return nil }
+    let rawEmpty = (cellStart == end)
+    let text = rawEmpty ? "" : stringTrim(String(decoding: bytes[cellStart..<end], as: UTF8.self))
+    cells.append(ClientTableCellData(text: text, rawEmpty: rawEmpty, colspan: 1, rowspan: 1))
+    return cells
   }
 
-    private enum ClientTableAlignment {
-      case none
-      case left
-      case center
-      case right
-    }
-
-    private static func splitClientTableRow(_ line: String) -> [String]? {
-      let bytes = Array(stringTrim(line).utf8)
+  private static func parseClientTableAlignments(_ line: String) -> [ClientTableAlignment]? {
+    guard let rawCells = splitClientTableRowWithRaw(line), !rawCells.isEmpty else { return nil }
+    var alignments: [ClientTableAlignment] = []
+    alignments.reserveCapacity(rawCells.count)
+    for cell in rawCells {
+      let bytes = Array(cell.text.utf8)
       guard !bytes.isEmpty else { return nil }
       var start = 0
       var end = bytes.count
-      var sawPipe = false
-      if bytes[0] == 124 {
-        sawPipe = true
-        start = 1
+      var leftColon = false
+      var rightColon = false
+      if bytes[start] == 58 {
+        leftColon = true
+        start += 1
       }
-      if end > start, bytes[end - 1] == 124 {
-        var backslashes = 0
-        var k = end - 2
-        while k >= start, bytes[k] == 92 {
-          backslashes += 1
-          k -= 1
-        }
-        if backslashes % 2 == 0 {
-          sawPipe = true
-          end -= 1
-        }
+      if end > start, bytes[end - 1] == 58 {
+        rightColon = true
+        end -= 1
       }
-      var backticks: BacktickIndex? = nil
-      func closingBacktick(after minPos: Int, length: Int) -> Int? {
-        if let existing = backticks {
-          return existing.closingRun(after: minPos, length: length)
-        }
-        let built = BacktickIndex(bytes: bytes, start: start, end: end)
-        backticks = built
-        return built.closingRun(after: minPos, length: length)
+      guard end > start else { return nil }
+      var p = start
+      while p < end {
+        if bytes[p] != 45 { return nil }
+        p += 1
       }
-      var cells: [String] = []
-      var cellStart = start
-      var i = start
-      while i < end {
-        let b = bytes[i]
-        if b == 92, i + 1 < end {
-          i += 2
-          continue
-        }
-        if b == 96 {
-          var run = 1
-          while i + run < end, bytes[i + run] == 96 { run += 1 }
-          if let closing = closingBacktick(after: i + run, length: run) {
-            i = closing + run
-          } else {
-            i += run
+      if leftColon && rightColon {
+        alignments.append(.center)
+      } else if rightColon {
+        alignments.append(.right)
+      } else if leftColon {
+        alignments.append(.left)
+      } else {
+        alignments.append(.none)
+      }
+    }
+    return alignments
+  }
+
+  private static func renderClientTableHTML(
+    alignments: [ClientTableAlignment],
+    headerCells rawHeaderCells: [ClientTableCellData],
+    bodyRows rawBodyRows: [[ClientTableCellData]],
+    imagePolicy: ImagePolicy,
+    remainingTableBytes: inout Int
+  ) -> String? {
+    let columnCount = alignments.count
+    guard columnCount > 0, remainingTableBytes > 0 else { return nil }
+
+    // Resolve horizontal `||` colspans in header and body rows, plus vertical `^` rowspans (`F38`).
+    var headerCells = rawHeaderCells
+    var hc = 1
+    while hc < headerCells.count {
+      if headerCells[hc].rawEmpty {
+        headerCells[hc].colspan = 0
+        var prev = hc - 1
+        while prev >= 0 {
+          if headerCells[prev].colspan > 0 {
+            headerCells[prev].colspan += 1
+            break
           }
-          continue
+          prev -= 1
         }
-        if b == 124 {
-          sawPipe = true
-          cells.append(stringTrim(String(decoding: bytes[cellStart..<i], as: UTF8.self)))
-          cellStart = i + 1
-        }
-        i += 1
       }
-      guard sawPipe else { return nil }
-      cells.append(stringTrim(String(decoding: bytes[cellStart..<end], as: UTF8.self)))
-      return cells
+      hc += 1
     }
 
-    private static func parseClientTableAlignments(_ line: String) -> [ClientTableAlignment]? {
-      guard let rawCells = splitClientTableRow(line), !rawCells.isEmpty else { return nil }
-      var alignments: [ClientTableAlignment] = []
-      alignments.reserveCapacity(rawCells.count)
-      for cell in rawCells {
-        let bytes = Array(cell.utf8)
-        guard !bytes.isEmpty else { return nil }
-        var start = 0
-        var end = bytes.count
-        var leftColon = false
-        var rightColon = false
-        if bytes[start] == 58 {
-          leftColon = true
-          start += 1
+    var bodyRows = rawBodyRows
+    var r = 0
+    while r < bodyRows.count {
+      var c = 0
+      while c < columnCount {
+        if c > 0 && bodyRows[r][c].rawEmpty {
+          bodyRows[r][c].colspan = 0
+          var prev = c - 1
+          while prev >= 0 {
+            if bodyRows[r][prev].colspan > 0 {
+              bodyRows[r][prev].colspan += 1
+              break
+            }
+            prev -= 1
+          }
         }
-        if end > start, bytes[end - 1] == 58 {
-          rightColon = true
-          end -= 1
+        if bodyRows[r][c].colspan > 0 && stringEquals(bodyRows[r][c].text, "^") && r > 0 {
+          var up = r - 1
+          var ownerRow = -1
+          while up >= 0 {
+            if bodyRows[up][c].rowspan > 0 {
+              ownerRow = up
+              break
+            }
+            up -= 1
+          }
+          if ownerRow >= 0 {
+            bodyRows[ownerRow][c].rowspan += 1
+            bodyRows[r][c].rowspan = 0
+            bodyRows[r][c].text = ""
+          }
         }
-        guard end > start else { return nil }
-        var p = start
-        while p < end {
-          if bytes[p] != 45 { return nil }
-          p += 1
-        }
-        if leftColon && rightColon {
-          alignments.append(.center)
-        } else if rightColon {
-          alignments.append(.right)
-        } else if leftColon {
-          alignments.append(.left)
-        } else {
-          alignments.append(.none)
-        }
+        c += 1
       }
-      return alignments
+      r += 1
     }
 
-    private static func parseClientTable(
-      lines: [String],
-      start: Int,
-      remainingTableCells: inout Int,
-      remainingTableBytes: inout Int
-    ) -> (html: String, nextIndex: Int)? {
-      guard remainingTableCells > 0, remainingTableBytes > 0, start + 1 < lines.count else {
-        return nil
+    let byteBudget = remainingTableBytes
+    var out: [UInt8] = []
+    out.reserveCapacity(min(byteBudget, min(65_536, columnCount * 32 + 96)))
+
+    func appendChecked(_ s: String) -> Bool {
+      let n = s.utf8.count
+      guard n <= byteBudget - out.count else { return false }
+      out.append(contentsOf: s.utf8)
+      return true
+    }
+
+    func appendAlignmentAttr(_ alignment: ClientTableAlignment) -> Bool {
+      switch alignment {
+      case .none: return true
+      case .left: return appendChecked(" style=\"text-align: left;\"")
+      case .center: return appendChecked(" style=\"text-align: center;\"")
+      case .right: return appendChecked(" style=\"text-align: right;\"")
       }
-      let headerLine = lines[start]
-      let separatorLine = lines[start + 1]
-      guard stringContains(headerLine, "|"), stringContains(separatorLine, "|") else { return nil }
-      guard let headerCells = splitClientTableRow(headerLine),
-        let alignments = parseClientTableAlignments(separatorLine),
-        headerCells.count == alignments.count
-      else { return nil }
+    }
 
-      let columnCount = headerCells.count
-      guard columnCount > 0 else { return nil }
-      if columnCount > remainingTableCells {
-        remainingTableCells = 0
-        return nil
-      }
-
-      var localRemainingCells = remainingTableCells - columnCount
-      let byteBudget = remainingTableBytes
-      var out: [UInt8] = []
-      out.reserveCapacity(min(byteBudget, min(65_536, columnCount * 32 + 96)))
-
-      func appendChecked(_ s: String) -> Bool {
-        let n = s.utf8.count
-        guard n <= byteBudget - out.count else { return false }
-        out.append(contentsOf: s.utf8)
-        return true
-      }
-
-      func appendAlignmentAttr(_ alignment: ClientTableAlignment) -> Bool {
-        switch alignment {
-        case .none: return true
-        case .left: return appendChecked(" style=\"text-align: left;\"")
-        case .center: return appendChecked(" style=\"text-align: center;\"")
-        case .right: return appendChecked(" style=\"text-align: right;\"")
+    func appendSpanAttrs(colspan: Int, rowspan: Int) -> Bool {
+      if colspan > 1 {
+        guard appendChecked(" colspan=\""), appendChecked(intToString(colspan)), appendChecked("\"") else {
+          return false
         }
       }
-
-      guard appendChecked("<div class=\"markdown-table-scroll\"><table><thead><tr>") else {
-        remainingTableBytes = 0
-        return nil
+      if rowspan > 1 {
+        guard appendChecked(" rowspan=\""), appendChecked(intToString(rowspan)), appendChecked("\"") else {
+          return false
+        }
       }
-      var col = 0
-      while col < columnCount {
+      return true
+    }
+
+    guard appendChecked("<div class=\"markdown-table-scroll\"><table><thead><tr>") else {
+      remainingTableBytes = 0
+      return nil
+    }
+    var col = 0
+    while col < columnCount {
+      let cell = headerCells[col]
+      if cell.colspan > 0 && cell.rowspan > 0 {
         guard appendChecked("<th"),
           appendAlignmentAttr(alignments[col]),
+          appendSpanAttrs(colspan: cell.colspan, rowspan: cell.rowspan),
           appendChecked(">"),
-          appendChecked(stringIsEmpty(headerCells[col]) ? "" : renderInlines(headerCells[col], depth: 0)),
+          appendChecked(
+            stringIsEmpty(cell.text)
+              ? ""
+              : renderClientInlines(cell.text, imagePolicy: imagePolicy, allowStandaloneFigure: false)
+          ),
           appendChecked("</th>")
         else {
           remainingTableBytes = 0
           return nil
         }
-        col += 1
       }
-      guard appendChecked("</tr></thead>") else {
+      col += 1
+    }
+    guard appendChecked("</tr></thead>") else {
+      remainingTableBytes = 0
+      return nil
+    }
+    if !bodyRows.isEmpty {
+      guard appendChecked("<tbody>") else {
         remainingTableBytes = 0
         return nil
       }
-      var i = start + 2
-      var wroteBody = false
-      while i < lines.count {
-        let rowTrimmed = stringTrim(lines[i])
-        if stringIsEmpty(rowTrimmed) || !stringContains(rowTrimmed, "|") { break }
-        if let _ = parseOpeningFence(lines[i]) { break }
-        if let _ = parseHeading(rowTrimmed) { break }
-        guard let rowCells = splitClientTableRow(rowTrimmed) else { break }
-        if columnCount > localRemainingCells {
-          remainingTableCells = 0
-          return nil
-        }
-        localRemainingCells -= columnCount
-        if !wroteBody {
-          guard appendChecked("<tbody>") else {
-            remainingTableBytes = 0
-            return nil
-          }
-          wroteBody = true
-        }
+      var rowIdx = 0
+      while rowIdx < bodyRows.count {
         guard appendChecked("<tr>") else {
           remainingTableBytes = 0
           return nil
         }
         var c = 0
         while c < columnCount {
-          let cellText = c < rowCells.count ? rowCells[c] : ""
-          guard appendChecked("<td"),
-            appendAlignmentAttr(alignments[c]),
-            appendChecked(">"),
-            appendChecked(stringIsEmpty(cellText) ? "" : renderInlines(cellText, depth: 0)),
-            appendChecked("</td>")
-          else {
-            remainingTableBytes = 0
-            return nil
+          let cell = bodyRows[rowIdx][c]
+          if cell.colspan > 0 && cell.rowspan > 0 {
+            guard appendChecked("<td"),
+              appendAlignmentAttr(alignments[c]),
+              appendSpanAttrs(colspan: cell.colspan, rowspan: cell.rowspan),
+              appendChecked(">"),
+              appendChecked(
+                stringIsEmpty(cell.text)
+                  ? ""
+                  : renderClientInlines(cell.text, imagePolicy: imagePolicy, allowStandaloneFigure: false)
+              ),
+              appendChecked("</td>")
+            else {
+              remainingTableBytes = 0
+              return nil
+            }
           }
           c += 1
         }
@@ -1744,22 +3098,20 @@ extension MarkdownRenderer {
           remainingTableBytes = 0
           return nil
         }
-        i += 1
+        rowIdx += 1
       }
-      if wroteBody {
-        guard appendChecked("</tbody>") else {
-          remainingTableBytes = 0
-          return nil
-        }
-      }
-      guard appendChecked("</table></div>\n") else {
+      guard appendChecked("</tbody>") else {
         remainingTableBytes = 0
         return nil
       }
-      remainingTableCells = localRemainingCells
-      remainingTableBytes -= out.count
-      return (String(decoding: out, as: UTF8.self), i)
     }
+    guard appendChecked("</table></div>\n") else {
+      remainingTableBytes = 0
+      return nil
+    }
+    remainingTableBytes -= out.count
+    return String(decoding: out, as: UTF8.self)
+  }
 
     private static func isASCIIPunctuation(_ byte: UInt8) -> Bool {
       (byte >= 33 && byte <= 47) || (byte >= 58 && byte <= 64)
@@ -2094,16 +3446,568 @@ extension MarkdownRenderer {
       return .matched(destination: decodedDestination, title: decodedTitle, closeParenIndex: pos)
     }
 
-    private static func unescapeMarkdownDestination(_ bytes: ArraySlice<UInt8>) -> String {
+    // Packed sorted HTML5 named character reference table (2,125 CommonMark 0.31.2
+    // / HTML5 entities matching swift-cmark `entities.inc`, `F31`).
+    // Format: `~<name> <utf8-value>~...~` (neither `~` nor ` ` occurs in names or values).
+    // Pure StaticString binary search: zero heap allocations, zero stdlib normalization (WASI-safe).
+    // swiftformat:disable all
+    private static let html5EntitiesTable: StaticString = """
+    ~AElig \u{C6}~AMP &~Aacute \u{C1}~Abreve \u{102}~Acirc \u{C2}~Acy \u{410}~Afr \u{1D504}\
+    ~Agrave \u{C0}~Alpha \u{391}~Amacr \u{100}~And \u{2A53}~Aogon \u{104}~Aopf \u{1D538}\
+    ~ApplyFunction \u{2061}~Aring \u{C5}~Ascr \u{1D49C}~Assign \u{2254}~Atilde \u{C3}~Auml \u{C4}\
+    ~Backslash \u{2216}~Barv \u{2AE7}~Barwed \u{2306}~Bcy \u{411}~Because \u{2235}~Bernoullis \u{212C}\
+    ~Beta \u{392}~Bfr \u{1D505}~Bopf \u{1D539}~Breve \u{2D8}~Bscr \u{212C}~Bumpeq \u{224E}~CHcy \u{427}\
+    ~COPY \u{A9}~Cacute \u{106}~Cap \u{22D2}~CapitalDifferentialD \u{2145}~Cayleys \u{212D}\
+    ~Ccaron \u{10C}~Ccedil \u{C7}~Ccirc \u{108}~Cconint \u{2230}~Cdot \u{10A}~Cedilla \u{B8}\
+    ~CenterDot \u{B7}~Cfr \u{212D}~Chi \u{3A7}~CircleDot \u{2299}~CircleMinus \u{2296}\
+    ~CirclePlus \u{2295}~CircleTimes \u{2297}~ClockwiseContourIntegral \u{2232}\
+    ~CloseCurlyDoubleQuote \u{201D}~CloseCurlyQuote \u{2019}~Colon \u{2237}~Colone \u{2A74}\
+    ~Congruent \u{2261}~Conint \u{222F}~ContourIntegral \u{222E}~Copf \u{2102}~Coproduct \u{2210}\
+    ~CounterClockwiseContourIntegral \u{2233}~Cross \u{2A2F}~Cscr \u{1D49E}~Cup \u{22D3}~CupCap \u{224D}\
+    ~DD \u{2145}~DDotrahd \u{2911}~DJcy \u{402}~DScy \u{405}~DZcy \u{40F}~Dagger \u{2021}~Darr \u{21A1}\
+    ~Dashv \u{2AE4}~Dcaron \u{10E}~Dcy \u{414}~Del \u{2207}~Delta \u{394}~Dfr \u{1D507}\
+    ~DiacriticalAcute \u{B4}~DiacriticalDot \u{2D9}~DiacriticalDoubleAcute \u{2DD}~DiacriticalGrave `\
+    ~DiacriticalTilde \u{2DC}~Diamond \u{22C4}~DifferentialD \u{2146}~Dopf \u{1D53B}~Dot \u{A8}\
+    ~DotDot \u{20DC}~DotEqual \u{2250}~DoubleContourIntegral \u{222F}~DoubleDot \u{A8}\
+    ~DoubleDownArrow \u{21D3}~DoubleLeftArrow \u{21D0}~DoubleLeftRightArrow \u{21D4}\
+    ~DoubleLeftTee \u{2AE4}~DoubleLongLeftArrow \u{27F8}~DoubleLongLeftRightArrow \u{27FA}\
+    ~DoubleLongRightArrow \u{27F9}~DoubleRightArrow \u{21D2}~DoubleRightTee \u{22A8}\
+    ~DoubleUpArrow \u{21D1}~DoubleUpDownArrow \u{21D5}~DoubleVerticalBar \u{2225}~DownArrow \u{2193}\
+    ~DownArrowBar \u{2913}~DownArrowUpArrow \u{21F5}~DownBreve \u{311}~DownLeftRightVector \u{2950}\
+    ~DownLeftTeeVector \u{295E}~DownLeftVector \u{21BD}~DownLeftVectorBar \u{2956}\
+    ~DownRightTeeVector \u{295F}~DownRightVector \u{21C1}~DownRightVectorBar \u{2957}~DownTee \u{22A4}\
+    ~DownTeeArrow \u{21A7}~Downarrow \u{21D3}~Dscr \u{1D49F}~Dstrok \u{110}~ENG \u{14A}~ETH \u{D0}\
+    ~Eacute \u{C9}~Ecaron \u{11A}~Ecirc \u{CA}~Ecy \u{42D}~Edot \u{116}~Efr \u{1D508}~Egrave \u{C8}\
+    ~Element \u{2208}~Emacr \u{112}~EmptySmallSquare \u{25FB}~EmptyVerySmallSquare \u{25AB}\
+    ~Eogon \u{118}~Eopf \u{1D53C}~Epsilon \u{395}~Equal \u{2A75}~EqualTilde \u{2242}\
+    ~Equilibrium \u{21CC}~Escr \u{2130}~Esim \u{2A73}~Eta \u{397}~Euml \u{CB}~Exists \u{2203}\
+    ~ExponentialE \u{2147}~Fcy \u{424}~Ffr \u{1D509}~FilledSmallSquare \u{25FC}\
+    ~FilledVerySmallSquare \u{25AA}~Fopf \u{1D53D}~ForAll \u{2200}~Fouriertrf \u{2131}~Fscr \u{2131}\
+    ~GJcy \u{403}~GT >~Gamma \u{393}~Gammad \u{3DC}~Gbreve \u{11E}~Gcedil \u{122}~Gcirc \u{11C}\
+    ~Gcy \u{413}~Gdot \u{120}~Gfr \u{1D50A}~Gg \u{22D9}~Gopf \u{1D53E}~GreaterEqual \u{2265}\
+    ~GreaterEqualLess \u{22DB}~GreaterFullEqual \u{2267}~GreaterGreater \u{2AA2}~GreaterLess \u{2277}\
+    ~GreaterSlantEqual \u{2A7E}~GreaterTilde \u{2273}~Gscr \u{1D4A2}~Gt \u{226B}~HARDcy \u{42A}\
+    ~Hacek \u{2C7}~Hat ^~Hcirc \u{124}~Hfr \u{210C}~HilbertSpace \u{210B}~Hopf \u{210D}\
+    ~HorizontalLine \u{2500}~Hscr \u{210B}~Hstrok \u{126}~HumpDownHump \u{224E}~HumpEqual \u{224F}\
+    ~IEcy \u{415}~IJlig \u{132}~IOcy \u{401}~Iacute \u{CD}~Icirc \u{CE}~Icy \u{418}~Idot \u{130}\
+    ~Ifr \u{2111}~Igrave \u{CC}~Im \u{2111}~Imacr \u{12A}~ImaginaryI \u{2148}~Implies \u{21D2}\
+    ~Int \u{222C}~Integral \u{222B}~Intersection \u{22C2}~InvisibleComma \u{2063}\
+    ~InvisibleTimes \u{2062}~Iogon \u{12E}~Iopf \u{1D540}~Iota \u{399}~Iscr \u{2110}~Itilde \u{128}\
+    ~Iukcy \u{406}~Iuml \u{CF}~Jcirc \u{134}~Jcy \u{419}~Jfr \u{1D50D}~Jopf \u{1D541}~Jscr \u{1D4A5}\
+    ~Jsercy \u{408}~Jukcy \u{404}~KHcy \u{425}~KJcy \u{40C}~Kappa \u{39A}~Kcedil \u{136}~Kcy \u{41A}\
+    ~Kfr \u{1D50E}~Kopf \u{1D542}~Kscr \u{1D4A6}~LJcy \u{409}~LT <~Lacute \u{139}~Lambda \u{39B}\
+    ~Lang \u{27EA}~Laplacetrf \u{2112}~Larr \u{219E}~Lcaron \u{13D}~Lcedil \u{13B}~Lcy \u{41B}\
+    ~LeftAngleBracket \u{27E8}~LeftArrow \u{2190}~LeftArrowBar \u{21E4}~LeftArrowRightArrow \u{21C6}\
+    ~LeftCeiling \u{2308}~LeftDoubleBracket \u{27E6}~LeftDownTeeVector \u{2961}~LeftDownVector \u{21C3}\
+    ~LeftDownVectorBar \u{2959}~LeftFloor \u{230A}~LeftRightArrow \u{2194}~LeftRightVector \u{294E}\
+    ~LeftTee \u{22A3}~LeftTeeArrow \u{21A4}~LeftTeeVector \u{295A}~LeftTriangle \u{22B2}\
+    ~LeftTriangleBar \u{29CF}~LeftTriangleEqual \u{22B4}~LeftUpDownVector \u{2951}\
+    ~LeftUpTeeVector \u{2960}~LeftUpVector \u{21BF}~LeftUpVectorBar \u{2958}~LeftVector \u{21BC}\
+    ~LeftVectorBar \u{2952}~Leftarrow \u{21D0}~Leftrightarrow \u{21D4}~LessEqualGreater \u{22DA}\
+    ~LessFullEqual \u{2266}~LessGreater \u{2276}~LessLess \u{2AA1}~LessSlantEqual \u{2A7D}\
+    ~LessTilde \u{2272}~Lfr \u{1D50F}~Ll \u{22D8}~Lleftarrow \u{21DA}~Lmidot \u{13F}\
+    ~LongLeftArrow \u{27F5}~LongLeftRightArrow \u{27F7}~LongRightArrow \u{27F6}~Longleftarrow \u{27F8}\
+    ~Longleftrightarrow \u{27FA}~Longrightarrow \u{27F9}~Lopf \u{1D543}~LowerLeftArrow \u{2199}\
+    ~LowerRightArrow \u{2198}~Lscr \u{2112}~Lsh \u{21B0}~Lstrok \u{141}~Lt \u{226A}~Map \u{2905}\
+    ~Mcy \u{41C}~MediumSpace \u{205F}~Mellintrf \u{2133}~Mfr \u{1D510}~MinusPlus \u{2213}~Mopf \u{1D544}\
+    ~Mscr \u{2133}~Mu \u{39C}~NJcy \u{40A}~Nacute \u{143}~Ncaron \u{147}~Ncedil \u{145}~Ncy \u{41D}\
+    ~NegativeMediumSpace \u{200B}~NegativeThickSpace \u{200B}~NegativeThinSpace \u{200B}\
+    ~NegativeVeryThinSpace \u{200B}~NestedGreaterGreater \u{226B}~NestedLessLess \u{226A}~NewLine \u{A}\
+    ~Nfr \u{1D511}~NoBreak \u{2060}~NonBreakingSpace \u{A0}~Nopf \u{2115}~Not \u{2AEC}\
+    ~NotCongruent \u{2262}~NotCupCap \u{226D}~NotDoubleVerticalBar \u{2226}~NotElement \u{2209}\
+    ~NotEqual \u{2260}~NotEqualTilde \u{2242}\u{338}~NotExists \u{2204}~NotGreater \u{226F}\
+    ~NotGreaterEqual \u{2271}~NotGreaterFullEqual \u{2267}\u{338}~NotGreaterGreater \u{226B}\u{338}\
+    ~NotGreaterLess \u{2279}~NotGreaterSlantEqual \u{2A7E}\u{338}~NotGreaterTilde \u{2275}\
+    ~NotHumpDownHump \u{224E}\u{338}~NotHumpEqual \u{224F}\u{338}~NotLeftTriangle \u{22EA}\
+    ~NotLeftTriangleBar \u{29CF}\u{338}~NotLeftTriangleEqual \u{22EC}~NotLess \u{226E}\
+    ~NotLessEqual \u{2270}~NotLessGreater \u{2278}~NotLessLess \u{226A}\u{338}\
+    ~NotLessSlantEqual \u{2A7D}\u{338}~NotLessTilde \u{2274}~NotNestedGreaterGreater \u{2AA2}\u{338}\
+    ~NotNestedLessLess \u{2AA1}\u{338}~NotPrecedes \u{2280}~NotPrecedesEqual \u{2AAF}\u{338}\
+    ~NotPrecedesSlantEqual \u{22E0}~NotReverseElement \u{220C}~NotRightTriangle \u{22EB}\
+    ~NotRightTriangleBar \u{29D0}\u{338}~NotRightTriangleEqual \u{22ED}~NotSquareSubset \u{228F}\u{338}\
+    ~NotSquareSubsetEqual \u{22E2}~NotSquareSuperset \u{2290}\u{338}~NotSquareSupersetEqual \u{22E3}\
+    ~NotSubset \u{2282}\u{20D2}~NotSubsetEqual \u{2288}~NotSucceeds \u{2281}\
+    ~NotSucceedsEqual \u{2AB0}\u{338}~NotSucceedsSlantEqual \u{22E1}~NotSucceedsTilde \u{227F}\u{338}\
+    ~NotSuperset \u{2283}\u{20D2}~NotSupersetEqual \u{2289}~NotTilde \u{2241}~NotTildeEqual \u{2244}\
+    ~NotTildeFullEqual \u{2247}~NotTildeTilde \u{2249}~NotVerticalBar \u{2224}~Nscr \u{1D4A9}\
+    ~Ntilde \u{D1}~Nu \u{39D}~OElig \u{152}~Oacute \u{D3}~Ocirc \u{D4}~Ocy \u{41E}~Odblac \u{150}\
+    ~Ofr \u{1D512}~Ograve \u{D2}~Omacr \u{14C}~Omega \u{3A9}~Omicron \u{39F}~Oopf \u{1D546}\
+    ~OpenCurlyDoubleQuote \u{201C}~OpenCurlyQuote \u{2018}~Or \u{2A54}~Oscr \u{1D4AA}~Oslash \u{D8}\
+    ~Otilde \u{D5}~Otimes \u{2A37}~Ouml \u{D6}~OverBar \u{203E}~OverBrace \u{23DE}~OverBracket \u{23B4}\
+    ~OverParenthesis \u{23DC}~PartialD \u{2202}~Pcy \u{41F}~Pfr \u{1D513}~Phi \u{3A6}~Pi \u{3A0}\
+    ~PlusMinus \u{B1}~Poincareplane \u{210C}~Popf \u{2119}~Pr \u{2ABB}~Precedes \u{227A}\
+    ~PrecedesEqual \u{2AAF}~PrecedesSlantEqual \u{227C}~PrecedesTilde \u{227E}~Prime \u{2033}\
+    ~Product \u{220F}~Proportion \u{2237}~Proportional \u{221D}~Pscr \u{1D4AB}~Psi \u{3A8}~QUOT \u{22}\
+    ~Qfr \u{1D514}~Qopf \u{211A}~Qscr \u{1D4AC}~RBarr \u{2910}~REG \u{AE}~Racute \u{154}~Rang \u{27EB}\
+    ~Rarr \u{21A0}~Rarrtl \u{2916}~Rcaron \u{158}~Rcedil \u{156}~Rcy \u{420}~Re \u{211C}\
+    ~ReverseElement \u{220B}~ReverseEquilibrium \u{21CB}~ReverseUpEquilibrium \u{296F}~Rfr \u{211C}\
+    ~Rho \u{3A1}~RightAngleBracket \u{27E9}~RightArrow \u{2192}~RightArrowBar \u{21E5}\
+    ~RightArrowLeftArrow \u{21C4}~RightCeiling \u{2309}~RightDoubleBracket \u{27E7}\
+    ~RightDownTeeVector \u{295D}~RightDownVector \u{21C2}~RightDownVectorBar \u{2955}\
+    ~RightFloor \u{230B}~RightTee \u{22A2}~RightTeeArrow \u{21A6}~RightTeeVector \u{295B}\
+    ~RightTriangle \u{22B3}~RightTriangleBar \u{29D0}~RightTriangleEqual \u{22B5}\
+    ~RightUpDownVector \u{294F}~RightUpTeeVector \u{295C}~RightUpVector \u{21BE}\
+    ~RightUpVectorBar \u{2954}~RightVector \u{21C0}~RightVectorBar \u{2953}~Rightarrow \u{21D2}\
+    ~Ropf \u{211D}~RoundImplies \u{2970}~Rrightarrow \u{21DB}~Rscr \u{211B}~Rsh \u{21B1}\
+    ~RuleDelayed \u{29F4}~SHCHcy \u{429}~SHcy \u{428}~SOFTcy \u{42C}~Sacute \u{15A}~Sc \u{2ABC}\
+    ~Scaron \u{160}~Scedil \u{15E}~Scirc \u{15C}~Scy \u{421}~Sfr \u{1D516}~ShortDownArrow \u{2193}\
+    ~ShortLeftArrow \u{2190}~ShortRightArrow \u{2192}~ShortUpArrow \u{2191}~Sigma \u{3A3}\
+    ~SmallCircle \u{2218}~Sopf \u{1D54A}~Sqrt \u{221A}~Square \u{25A1}~SquareIntersection \u{2293}\
+    ~SquareSubset \u{228F}~SquareSubsetEqual \u{2291}~SquareSuperset \u{2290}\
+    ~SquareSupersetEqual \u{2292}~SquareUnion \u{2294}~Sscr \u{1D4AE}~Star \u{22C6}~Sub \u{22D0}\
+    ~Subset \u{22D0}~SubsetEqual \u{2286}~Succeeds \u{227B}~SucceedsEqual \u{2AB0}\
+    ~SucceedsSlantEqual \u{227D}~SucceedsTilde \u{227F}~SuchThat \u{220B}~Sum \u{2211}~Sup \u{22D1}\
+    ~Superset \u{2283}~SupersetEqual \u{2287}~Supset \u{22D1}~THORN \u{DE}~TRADE \u{2122}~TSHcy \u{40B}\
+    ~TScy \u{426}~Tab \u{9}~Tau \u{3A4}~Tcaron \u{164}~Tcedil \u{162}~Tcy \u{422}~Tfr \u{1D517}\
+    ~Therefore \u{2234}~Theta \u{398}~ThickSpace \u{205F}\u{200A}~ThinSpace \u{2009}~Tilde \u{223C}\
+    ~TildeEqual \u{2243}~TildeFullEqual \u{2245}~TildeTilde \u{2248}~Topf \u{1D54B}~TripleDot \u{20DB}\
+    ~Tscr \u{1D4AF}~Tstrok \u{166}~Uacute \u{DA}~Uarr \u{219F}~Uarrocir \u{2949}~Ubrcy \u{40E}\
+    ~Ubreve \u{16C}~Ucirc \u{DB}~Ucy \u{423}~Udblac \u{170}~Ufr \u{1D518}~Ugrave \u{D9}~Umacr \u{16A}\
+    ~UnderBar _~UnderBrace \u{23DF}~UnderBracket \u{23B5}~UnderParenthesis \u{23DD}~Union \u{22C3}\
+    ~UnionPlus \u{228E}~Uogon \u{172}~Uopf \u{1D54C}~UpArrow \u{2191}~UpArrowBar \u{2912}\
+    ~UpArrowDownArrow \u{21C5}~UpDownArrow \u{2195}~UpEquilibrium \u{296E}~UpTee \u{22A5}\
+    ~UpTeeArrow \u{21A5}~Uparrow \u{21D1}~Updownarrow \u{21D5}~UpperLeftArrow \u{2196}\
+    ~UpperRightArrow \u{2197}~Upsi \u{3D2}~Upsilon \u{3A5}~Uring \u{16E}~Uscr \u{1D4B0}~Utilde \u{168}\
+    ~Uuml \u{DC}~VDash \u{22AB}~Vbar \u{2AEB}~Vcy \u{412}~Vdash \u{22A9}~Vdashl \u{2AE6}~Vee \u{22C1}\
+    ~Verbar \u{2016}~Vert \u{2016}~VerticalBar \u{2223}~VerticalLine |~VerticalSeparator \u{2758}\
+    ~VerticalTilde \u{2240}~VeryThinSpace \u{200A}~Vfr \u{1D519}~Vopf \u{1D54D}~Vscr \u{1D4B1}\
+    ~Vvdash \u{22AA}~Wcirc \u{174}~Wedge \u{22C0}~Wfr \u{1D51A}~Wopf \u{1D54E}~Wscr \u{1D4B2}\
+    ~Xfr \u{1D51B}~Xi \u{39E}~Xopf \u{1D54F}~Xscr \u{1D4B3}~YAcy \u{42F}~YIcy \u{407}~YUcy \u{42E}\
+    ~Yacute \u{DD}~Ycirc \u{176}~Ycy \u{42B}~Yfr \u{1D51C}~Yopf \u{1D550}~Yscr \u{1D4B4}~Yuml \u{178}\
+    ~ZHcy \u{416}~Zacute \u{179}~Zcaron \u{17D}~Zcy \u{417}~Zdot \u{17B}~ZeroWidthSpace \u{200B}\
+    ~Zeta \u{396}~Zfr \u{2128}~Zopf \u{2124}~Zscr \u{1D4B5}~aacute \u{E1}~abreve \u{103}~ac \u{223E}\
+    ~acE \u{223E}\u{333}~acd \u{223F}~acirc \u{E2}~acute \u{B4}~acy \u{430}~aelig \u{E6}~af \u{2061}\
+    ~afr \u{1D51E}~agrave \u{E0}~alefsym \u{2135}~aleph \u{2135}~alpha \u{3B1}~amacr \u{101}\
+    ~amalg \u{2A3F}~amp &~and \u{2227}~andand \u{2A55}~andd \u{2A5C}~andslope \u{2A58}~andv \u{2A5A}\
+    ~ang \u{2220}~ange \u{29A4}~angle \u{2220}~angmsd \u{2221}~angmsdaa \u{29A8}~angmsdab \u{29A9}\
+    ~angmsdac \u{29AA}~angmsdad \u{29AB}~angmsdae \u{29AC}~angmsdaf \u{29AD}~angmsdag \u{29AE}\
+    ~angmsdah \u{29AF}~angrt \u{221F}~angrtvb \u{22BE}~angrtvbd \u{299D}~angsph \u{2222}~angst \u{C5}\
+    ~angzarr \u{237C}~aogon \u{105}~aopf \u{1D552}~ap \u{2248}~apE \u{2A70}~apacir \u{2A6F}~ape \u{224A}\
+    ~apid \u{224B}~apos '~approx \u{2248}~approxeq \u{224A}~aring \u{E5}~ascr \u{1D4B6}~ast *\
+    ~asymp \u{2248}~asympeq \u{224D}~atilde \u{E3}~auml \u{E4}~awconint \u{2233}~awint \u{2A11}\
+    ~bNot \u{2AED}~backcong \u{224C}~backepsilon \u{3F6}~backprime \u{2035}~backsim \u{223D}\
+    ~backsimeq \u{22CD}~barvee \u{22BD}~barwed \u{2305}~barwedge \u{2305}~bbrk \u{23B5}\
+    ~bbrktbrk \u{23B6}~bcong \u{224C}~bcy \u{431}~bdquo \u{201E}~becaus \u{2235}~because \u{2235}\
+    ~bemptyv \u{29B0}~bepsi \u{3F6}~bernou \u{212C}~beta \u{3B2}~beth \u{2136}~between \u{226C}\
+    ~bfr \u{1D51F}~bigcap \u{22C2}~bigcirc \u{25EF}~bigcup \u{22C3}~bigodot \u{2A00}~bigoplus \u{2A01}\
+    ~bigotimes \u{2A02}~bigsqcup \u{2A06}~bigstar \u{2605}~bigtriangledown \u{25BD}\
+    ~bigtriangleup \u{25B3}~biguplus \u{2A04}~bigvee \u{22C1}~bigwedge \u{22C0}~bkarow \u{290D}\
+    ~blacklozenge \u{29EB}~blacksquare \u{25AA}~blacktriangle \u{25B4}~blacktriangledown \u{25BE}\
+    ~blacktriangleleft \u{25C2}~blacktriangleright \u{25B8}~blank \u{2423}~blk12 \u{2592}~blk14 \u{2591}\
+    ~blk34 \u{2593}~block \u{2588}~bne =\u{20E5}~bnequiv \u{2261}\u{20E5}~bnot \u{2310}~bopf \u{1D553}\
+    ~bot \u{22A5}~bottom \u{22A5}~bowtie \u{22C8}~boxDL \u{2557}~boxDR \u{2554}~boxDl \u{2556}\
+    ~boxDr \u{2553}~boxH \u{2550}~boxHD \u{2566}~boxHU \u{2569}~boxHd \u{2564}~boxHu \u{2567}\
+    ~boxUL \u{255D}~boxUR \u{255A}~boxUl \u{255C}~boxUr \u{2559}~boxV \u{2551}~boxVH \u{256C}\
+    ~boxVL \u{2563}~boxVR \u{2560}~boxVh \u{256B}~boxVl \u{2562}~boxVr \u{255F}~boxbox \u{29C9}\
+    ~boxdL \u{2555}~boxdR \u{2552}~boxdl \u{2510}~boxdr \u{250C}~boxh \u{2500}~boxhD \u{2565}\
+    ~boxhU \u{2568}~boxhd \u{252C}~boxhu \u{2534}~boxminus \u{229F}~boxplus \u{229E}~boxtimes \u{22A0}\
+    ~boxuL \u{255B}~boxuR \u{2558}~boxul \u{2518}~boxur \u{2514}~boxv \u{2502}~boxvH \u{256A}\
+    ~boxvL \u{2561}~boxvR \u{255E}~boxvh \u{253C}~boxvl \u{2524}~boxvr \u{251C}~bprime \u{2035}\
+    ~breve \u{2D8}~brvbar \u{A6}~bscr \u{1D4B7}~bsemi \u{204F}~bsim \u{223D}~bsime \u{22CD}~bsol \u{5C}\
+    ~bsolb \u{29C5}~bsolhsub \u{27C8}~bull \u{2022}~bullet \u{2022}~bump \u{224E}~bumpE \u{2AAE}\
+    ~bumpe \u{224F}~bumpeq \u{224F}~cacute \u{107}~cap \u{2229}~capand \u{2A44}~capbrcup \u{2A49}\
+    ~capcap \u{2A4B}~capcup \u{2A47}~capdot \u{2A40}~caps \u{2229}\u{FE00}~caret \u{2041}~caron \u{2C7}\
+    ~ccaps \u{2A4D}~ccaron \u{10D}~ccedil \u{E7}~ccirc \u{109}~ccups \u{2A4C}~ccupssm \u{2A50}\
+    ~cdot \u{10B}~cedil \u{B8}~cemptyv \u{29B2}~cent \u{A2}~centerdot \u{B7}~cfr \u{1D520}~chcy \u{447}\
+    ~check \u{2713}~checkmark \u{2713}~chi \u{3C7}~cir \u{25CB}~cirE \u{29C3}~circ \u{2C6}\
+    ~circeq \u{2257}~circlearrowleft \u{21BA}~circlearrowright \u{21BB}~circledR \u{AE}\
+    ~circledS \u{24C8}~circledast \u{229B}~circledcirc \u{229A}~circleddash \u{229D}~cire \u{2257}\
+    ~cirfnint \u{2A10}~cirmid \u{2AEF}~cirscir \u{29C2}~clubs \u{2663}~clubsuit \u{2663}~colon :\
+    ~colone \u{2254}~coloneq \u{2254}~comma ,~commat @~comp \u{2201}~compfn \u{2218}~complement \u{2201}\
+    ~complexes \u{2102}~cong \u{2245}~congdot \u{2A6D}~conint \u{222E}~copf \u{1D554}~coprod \u{2210}\
+    ~copy \u{A9}~copysr \u{2117}~crarr \u{21B5}~cross \u{2717}~cscr \u{1D4B8}~csub \u{2ACF}\
+    ~csube \u{2AD1}~csup \u{2AD0}~csupe \u{2AD2}~ctdot \u{22EF}~cudarrl \u{2938}~cudarrr \u{2935}\
+    ~cuepr \u{22DE}~cuesc \u{22DF}~cularr \u{21B6}~cularrp \u{293D}~cup \u{222A}~cupbrcap \u{2A48}\
+    ~cupcap \u{2A46}~cupcup \u{2A4A}~cupdot \u{228D}~cupor \u{2A45}~cups \u{222A}\u{FE00}\
+    ~curarr \u{21B7}~curarrm \u{293C}~curlyeqprec \u{22DE}~curlyeqsucc \u{22DF}~curlyvee \u{22CE}\
+    ~curlywedge \u{22CF}~curren \u{A4}~curvearrowleft \u{21B6}~curvearrowright \u{21B7}~cuvee \u{22CE}\
+    ~cuwed \u{22CF}~cwconint \u{2232}~cwint \u{2231}~cylcty \u{232D}~dArr \u{21D3}~dHar \u{2965}\
+    ~dagger \u{2020}~daleth \u{2138}~darr \u{2193}~dash \u{2010}~dashv \u{22A3}~dbkarow \u{290F}\
+    ~dblac \u{2DD}~dcaron \u{10F}~dcy \u{434}~dd \u{2146}~ddagger \u{2021}~ddarr \u{21CA}\
+    ~ddotseq \u{2A77}~deg \u{B0}~delta \u{3B4}~demptyv \u{29B1}~dfisht \u{297F}~dfr \u{1D521}\
+    ~dharl \u{21C3}~dharr \u{21C2}~diam \u{22C4}~diamond \u{22C4}~diamondsuit \u{2666}~diams \u{2666}\
+    ~die \u{A8}~digamma \u{3DD}~disin \u{22F2}~div \u{F7}~divide \u{F7}~divideontimes \u{22C7}\
+    ~divonx \u{22C7}~djcy \u{452}~dlcorn \u{231E}~dlcrop \u{230D}~dollar $~dopf \u{1D555}~dot \u{2D9}\
+    ~doteq \u{2250}~doteqdot \u{2251}~dotminus \u{2238}~dotplus \u{2214}~dotsquare \u{22A1}\
+    ~doublebarwedge \u{2306}~downarrow \u{2193}~downdownarrows \u{21CA}~downharpoonleft \u{21C3}\
+    ~downharpoonright \u{21C2}~drbkarow \u{2910}~drcorn \u{231F}~drcrop \u{230C}~dscr \u{1D4B9}\
+    ~dscy \u{455}~dsol \u{29F6}~dstrok \u{111}~dtdot \u{22F1}~dtri \u{25BF}~dtrif \u{25BE}\
+    ~duarr \u{21F5}~duhar \u{296F}~dwangle \u{29A6}~dzcy \u{45F}~dzigrarr \u{27FF}~eDDot \u{2A77}\
+    ~eDot \u{2251}~eacute \u{E9}~easter \u{2A6E}~ecaron \u{11B}~ecir \u{2256}~ecirc \u{EA}\
+    ~ecolon \u{2255}~ecy \u{44D}~edot \u{117}~ee \u{2147}~efDot \u{2252}~efr \u{1D522}~eg \u{2A9A}\
+    ~egrave \u{E8}~egs \u{2A96}~egsdot \u{2A98}~el \u{2A99}~elinters \u{23E7}~ell \u{2113}~els \u{2A95}\
+    ~elsdot \u{2A97}~emacr \u{113}~empty \u{2205}~emptyset \u{2205}~emptyv \u{2205}~emsp \u{2003}\
+    ~emsp13 \u{2004}~emsp14 \u{2005}~eng \u{14B}~ensp \u{2002}~eogon \u{119}~eopf \u{1D556}\
+    ~epar \u{22D5}~eparsl \u{29E3}~eplus \u{2A71}~epsi \u{3B5}~epsilon \u{3B5}~epsiv \u{3F5}\
+    ~eqcirc \u{2256}~eqcolon \u{2255}~eqsim \u{2242}~eqslantgtr \u{2A96}~eqslantless \u{2A95}~equals =\
+    ~equest \u{225F}~equiv \u{2261}~equivDD \u{2A78}~eqvparsl \u{29E5}~erDot \u{2253}~erarr \u{2971}\
+    ~escr \u{212F}~esdot \u{2250}~esim \u{2242}~eta \u{3B7}~eth \u{F0}~euml \u{EB}~euro \u{20AC}~excl !\
+    ~exist \u{2203}~expectation \u{2130}~exponentiale \u{2147}~fallingdotseq \u{2252}~fcy \u{444}\
+    ~female \u{2640}~ffilig \u{FB03}~fflig \u{FB00}~ffllig \u{FB04}~ffr \u{1D523}~filig \u{FB01}\
+    ~fjlig fj~flat \u{266D}~fllig \u{FB02}~fltns \u{25B1}~fnof \u{192}~fopf \u{1D557}~forall \u{2200}\
+    ~fork \u{22D4}~forkv \u{2AD9}~fpartint \u{2A0D}~frac12 \u{BD}~frac13 \u{2153}~frac14 \u{BC}\
+    ~frac15 \u{2155}~frac16 \u{2159}~frac18 \u{215B}~frac23 \u{2154}~frac25 \u{2156}~frac34 \u{BE}\
+    ~frac35 \u{2157}~frac38 \u{215C}~frac45 \u{2158}~frac56 \u{215A}~frac58 \u{215D}~frac78 \u{215E}\
+    ~frasl \u{2044}~frown \u{2322}~fscr \u{1D4BB}~gE \u{2267}~gEl \u{2A8C}~gacute \u{1F5}~gamma \u{3B3}\
+    ~gammad \u{3DD}~gap \u{2A86}~gbreve \u{11F}~gcirc \u{11D}~gcy \u{433}~gdot \u{121}~ge \u{2265}\
+    ~gel \u{22DB}~geq \u{2265}~geqq \u{2267}~geqslant \u{2A7E}~ges \u{2A7E}~gescc \u{2AA9}\
+    ~gesdot \u{2A80}~gesdoto \u{2A82}~gesdotol \u{2A84}~gesl \u{22DB}\u{FE00}~gesles \u{2A94}\
+    ~gfr \u{1D524}~gg \u{226B}~ggg \u{22D9}~gimel \u{2137}~gjcy \u{453}~gl \u{2277}~glE \u{2A92}\
+    ~gla \u{2AA5}~glj \u{2AA4}~gnE \u{2269}~gnap \u{2A8A}~gnapprox \u{2A8A}~gne \u{2A88}~gneq \u{2A88}\
+    ~gneqq \u{2269}~gnsim \u{22E7}~gopf \u{1D558}~grave `~gscr \u{210A}~gsim \u{2273}~gsime \u{2A8E}\
+    ~gsiml \u{2A90}~gt >~gtcc \u{2AA7}~gtcir \u{2A7A}~gtdot \u{22D7}~gtlPar \u{2995}~gtquest \u{2A7C}\
+    ~gtrapprox \u{2A86}~gtrarr \u{2978}~gtrdot \u{22D7}~gtreqless \u{22DB}~gtreqqless \u{2A8C}\
+    ~gtrless \u{2277}~gtrsim \u{2273}~gvertneqq \u{2269}\u{FE00}~gvnE \u{2269}\u{FE00}~hArr \u{21D4}\
+    ~hairsp \u{200A}~half \u{BD}~hamilt \u{210B}~hardcy \u{44A}~harr \u{2194}~harrcir \u{2948}\
+    ~harrw \u{21AD}~hbar \u{210F}~hcirc \u{125}~hearts \u{2665}~heartsuit \u{2665}~hellip \u{2026}\
+    ~hercon \u{22B9}~hfr \u{1D525}~hksearow \u{2925}~hkswarow \u{2926}~hoarr \u{21FF}~homtht \u{223B}\
+    ~hookleftarrow \u{21A9}~hookrightarrow \u{21AA}~hopf \u{1D559}~horbar \u{2015}~hscr \u{1D4BD}\
+    ~hslash \u{210F}~hstrok \u{127}~hybull \u{2043}~hyphen \u{2010}~iacute \u{ED}~ic \u{2063}\
+    ~icirc \u{EE}~icy \u{438}~iecy \u{435}~iexcl \u{A1}~iff \u{21D4}~ifr \u{1D526}~igrave \u{EC}\
+    ~ii \u{2148}~iiiint \u{2A0C}~iiint \u{222D}~iinfin \u{29DC}~iiota \u{2129}~ijlig \u{133}\
+    ~imacr \u{12B}~image \u{2111}~imagline \u{2110}~imagpart \u{2111}~imath \u{131}~imof \u{22B7}\
+    ~imped \u{1B5}~in \u{2208}~incare \u{2105}~infin \u{221E}~infintie \u{29DD}~inodot \u{131}\
+    ~int \u{222B}~intcal \u{22BA}~integers \u{2124}~intercal \u{22BA}~intlarhk \u{2A17}~intprod \u{2A3C}\
+    ~iocy \u{451}~iogon \u{12F}~iopf \u{1D55A}~iota \u{3B9}~iprod \u{2A3C}~iquest \u{BF}~iscr \u{1D4BE}\
+    ~isin \u{2208}~isinE \u{22F9}~isindot \u{22F5}~isins \u{22F4}~isinsv \u{22F3}~isinv \u{2208}\
+    ~it \u{2062}~itilde \u{129}~iukcy \u{456}~iuml \u{EF}~jcirc \u{135}~jcy \u{439}~jfr \u{1D527}\
+    ~jmath \u{237}~jopf \u{1D55B}~jscr \u{1D4BF}~jsercy \u{458}~jukcy \u{454}~kappa \u{3BA}\
+    ~kappav \u{3F0}~kcedil \u{137}~kcy \u{43A}~kfr \u{1D528}~kgreen \u{138}~khcy \u{445}~kjcy \u{45C}\
+    ~kopf \u{1D55C}~kscr \u{1D4C0}~lAarr \u{21DA}~lArr \u{21D0}~lAtail \u{291B}~lBarr \u{290E}\
+    ~lE \u{2266}~lEg \u{2A8B}~lHar \u{2962}~lacute \u{13A}~laemptyv \u{29B4}~lagran \u{2112}\
+    ~lambda \u{3BB}~lang \u{27E8}~langd \u{2991}~langle \u{27E8}~lap \u{2A85}~laquo \u{AB}~larr \u{2190}\
+    ~larrb \u{21E4}~larrbfs \u{291F}~larrfs \u{291D}~larrhk \u{21A9}~larrlp \u{21AB}~larrpl \u{2939}\
+    ~larrsim \u{2973}~larrtl \u{21A2}~lat \u{2AAB}~latail \u{2919}~late \u{2AAD}~lates \u{2AAD}\u{FE00}\
+    ~lbarr \u{290C}~lbbrk \u{2772}~lbrace {~lbrack [~lbrke \u{298B}~lbrksld \u{298F}~lbrkslu \u{298D}\
+    ~lcaron \u{13E}~lcedil \u{13C}~lceil \u{2308}~lcub {~lcy \u{43B}~ldca \u{2936}~ldquo \u{201C}\
+    ~ldquor \u{201E}~ldrdhar \u{2967}~ldrushar \u{294B}~ldsh \u{21B2}~le \u{2264}~leftarrow \u{2190}\
+    ~leftarrowtail \u{21A2}~leftharpoondown \u{21BD}~leftharpoonup \u{21BC}~leftleftarrows \u{21C7}\
+    ~leftrightarrow \u{2194}~leftrightarrows \u{21C6}~leftrightharpoons \u{21CB}\
+    ~leftrightsquigarrow \u{21AD}~leftthreetimes \u{22CB}~leg \u{22DA}~leq \u{2264}~leqq \u{2266}\
+    ~leqslant \u{2A7D}~les \u{2A7D}~lescc \u{2AA8}~lesdot \u{2A7F}~lesdoto \u{2A81}~lesdotor \u{2A83}\
+    ~lesg \u{22DA}\u{FE00}~lesges \u{2A93}~lessapprox \u{2A85}~lessdot \u{22D6}~lesseqgtr \u{22DA}\
+    ~lesseqqgtr \u{2A8B}~lessgtr \u{2276}~lesssim \u{2272}~lfisht \u{297C}~lfloor \u{230A}~lfr \u{1D529}\
+    ~lg \u{2276}~lgE \u{2A91}~lhard \u{21BD}~lharu \u{21BC}~lharul \u{296A}~lhblk \u{2584}~ljcy \u{459}\
+    ~ll \u{226A}~llarr \u{21C7}~llcorner \u{231E}~llhard \u{296B}~lltri \u{25FA}~lmidot \u{140}\
+    ~lmoust \u{23B0}~lmoustache \u{23B0}~lnE \u{2268}~lnap \u{2A89}~lnapprox \u{2A89}~lne \u{2A87}\
+    ~lneq \u{2A87}~lneqq \u{2268}~lnsim \u{22E6}~loang \u{27EC}~loarr \u{21FD}~lobrk \u{27E6}\
+    ~longleftarrow \u{27F5}~longleftrightarrow \u{27F7}~longmapsto \u{27FC}~longrightarrow \u{27F6}\
+    ~looparrowleft \u{21AB}~looparrowright \u{21AC}~lopar \u{2985}~lopf \u{1D55D}~loplus \u{2A2D}\
+    ~lotimes \u{2A34}~lowast \u{2217}~lowbar _~loz \u{25CA}~lozenge \u{25CA}~lozf \u{29EB}~lpar (\
+    ~lparlt \u{2993}~lrarr \u{21C6}~lrcorner \u{231F}~lrhar \u{21CB}~lrhard \u{296D}~lrm \u{200E}\
+    ~lrtri \u{22BF}~lsaquo \u{2039}~lscr \u{1D4C1}~lsh \u{21B0}~lsim \u{2272}~lsime \u{2A8D}\
+    ~lsimg \u{2A8F}~lsqb [~lsquo \u{2018}~lsquor \u{201A}~lstrok \u{142}~lt <~ltcc \u{2AA6}\
+    ~ltcir \u{2A79}~ltdot \u{22D6}~lthree \u{22CB}~ltimes \u{22C9}~ltlarr \u{2976}~ltquest \u{2A7B}\
+    ~ltrPar \u{2996}~ltri \u{25C3}~ltrie \u{22B4}~ltrif \u{25C2}~lurdshar \u{294A}~luruhar \u{2966}\
+    ~lvertneqq \u{2268}\u{FE00}~lvnE \u{2268}\u{FE00}~mDDot \u{223A}~macr \u{AF}~male \u{2642}\
+    ~malt \u{2720}~maltese \u{2720}~map \u{21A6}~mapsto \u{21A6}~mapstodown \u{21A7}~mapstoleft \u{21A4}\
+    ~mapstoup \u{21A5}~marker \u{25AE}~mcomma \u{2A29}~mcy \u{43C}~mdash \u{2014}~measuredangle \u{2221}\
+    ~mfr \u{1D52A}~mho \u{2127}~micro \u{B5}~mid \u{2223}~midast *~midcir \u{2AF0}~middot \u{B7}\
+    ~minus \u{2212}~minusb \u{229F}~minusd \u{2238}~minusdu \u{2A2A}~mlcp \u{2ADB}~mldr \u{2026}\
+    ~mnplus \u{2213}~models \u{22A7}~mopf \u{1D55E}~mp \u{2213}~mscr \u{1D4C2}~mstpos \u{223E}\
+    ~mu \u{3BC}~multimap \u{22B8}~mumap \u{22B8}~nGg \u{22D9}\u{338}~nGt \u{226B}\u{20D2}\
+    ~nGtv \u{226B}\u{338}~nLeftarrow \u{21CD}~nLeftrightarrow \u{21CE}~nLl \u{22D8}\u{338}\
+    ~nLt \u{226A}\u{20D2}~nLtv \u{226A}\u{338}~nRightarrow \u{21CF}~nVDash \u{22AF}~nVdash \u{22AE}\
+    ~nabla \u{2207}~nacute \u{144}~nang \u{2220}\u{20D2}~nap \u{2249}~napE \u{2A70}\u{338}\
+    ~napid \u{224B}\u{338}~napos \u{149}~napprox \u{2249}~natur \u{266E}~natural \u{266E}\
+    ~naturals \u{2115}~nbsp \u{A0}~nbump \u{224E}\u{338}~nbumpe \u{224F}\u{338}~ncap \u{2A43}\
+    ~ncaron \u{148}~ncedil \u{146}~ncong \u{2247}~ncongdot \u{2A6D}\u{338}~ncup \u{2A42}~ncy \u{43D}\
+    ~ndash \u{2013}~ne \u{2260}~neArr \u{21D7}~nearhk \u{2924}~nearr \u{2197}~nearrow \u{2197}\
+    ~nedot \u{2250}\u{338}~nequiv \u{2262}~nesear \u{2928}~nesim \u{2242}\u{338}~nexist \u{2204}\
+    ~nexists \u{2204}~nfr \u{1D52B}~ngE \u{2267}\u{338}~nge \u{2271}~ngeq \u{2271}~ngeqq \u{2267}\u{338}\
+    ~ngeqslant \u{2A7E}\u{338}~nges \u{2A7E}\u{338}~ngsim \u{2275}~ngt \u{226F}~ngtr \u{226F}\
+    ~nhArr \u{21CE}~nharr \u{21AE}~nhpar \u{2AF2}~ni \u{220B}~nis \u{22FC}~nisd \u{22FA}~niv \u{220B}\
+    ~njcy \u{45A}~nlArr \u{21CD}~nlE \u{2266}\u{338}~nlarr \u{219A}~nldr \u{2025}~nle \u{2270}\
+    ~nleftarrow \u{219A}~nleftrightarrow \u{21AE}~nleq \u{2270}~nleqq \u{2266}\u{338}\
+    ~nleqslant \u{2A7D}\u{338}~nles \u{2A7D}\u{338}~nless \u{226E}~nlsim \u{2274}~nlt \u{226E}\
+    ~nltri \u{22EA}~nltrie \u{22EC}~nmid \u{2224}~nopf \u{1D55F}~not \u{AC}~notin \u{2209}\
+    ~notinE \u{22F9}\u{338}~notindot \u{22F5}\u{338}~notinva \u{2209}~notinvb \u{22F7}~notinvc \u{22F6}\
+    ~notni \u{220C}~notniva \u{220C}~notnivb \u{22FE}~notnivc \u{22FD}~npar \u{2226}~nparallel \u{2226}\
+    ~nparsl \u{2AFD}\u{20E5}~npart \u{2202}\u{338}~npolint \u{2A14}~npr \u{2280}~nprcue \u{22E0}\
+    ~npre \u{2AAF}\u{338}~nprec \u{2280}~npreceq \u{2AAF}\u{338}~nrArr \u{21CF}~nrarr \u{219B}\
+    ~nrarrc \u{2933}\u{338}~nrarrw \u{219D}\u{338}~nrightarrow \u{219B}~nrtri \u{22EB}~nrtrie \u{22ED}\
+    ~nsc \u{2281}~nsccue \u{22E1}~nsce \u{2AB0}\u{338}~nscr \u{1D4C3}~nshortmid \u{2224}\
+    ~nshortparallel \u{2226}~nsim \u{2241}~nsime \u{2244}~nsimeq \u{2244}~nsmid \u{2224}~nspar \u{2226}\
+    ~nsqsube \u{22E2}~nsqsupe \u{22E3}~nsub \u{2284}~nsubE \u{2AC5}\u{338}~nsube \u{2288}\
+    ~nsubset \u{2282}\u{20D2}~nsubseteq \u{2288}~nsubseteqq \u{2AC5}\u{338}~nsucc \u{2281}\
+    ~nsucceq \u{2AB0}\u{338}~nsup \u{2285}~nsupE \u{2AC6}\u{338}~nsupe \u{2289}~nsupset \u{2283}\u{20D2}\
+    ~nsupseteq \u{2289}~nsupseteqq \u{2AC6}\u{338}~ntgl \u{2279}~ntilde \u{F1}~ntlg \u{2278}\
+    ~ntriangleleft \u{22EA}~ntrianglelefteq \u{22EC}~ntriangleright \u{22EB}~ntrianglerighteq \u{22ED}\
+    ~nu \u{3BD}~num #~numero \u{2116}~numsp \u{2007}~nvDash \u{22AD}~nvHarr \u{2904}\
+    ~nvap \u{224D}\u{20D2}~nvdash \u{22AC}~nvge \u{2265}\u{20D2}~nvgt >\u{20D2}~nvinfin \u{29DE}\
+    ~nvlArr \u{2902}~nvle \u{2264}\u{20D2}~nvlt <\u{20D2}~nvltrie \u{22B4}\u{20D2}~nvrArr \u{2903}\
+    ~nvrtrie \u{22B5}\u{20D2}~nvsim \u{223C}\u{20D2}~nwArr \u{21D6}~nwarhk \u{2923}~nwarr \u{2196}\
+    ~nwarrow \u{2196}~nwnear \u{2927}~oS \u{24C8}~oacute \u{F3}~oast \u{229B}~ocir \u{229A}~ocirc \u{F4}\
+    ~ocy \u{43E}~odash \u{229D}~odblac \u{151}~odiv \u{2A38}~odot \u{2299}~odsold \u{29BC}~oelig \u{153}\
+    ~ofcir \u{29BF}~ofr \u{1D52C}~ogon \u{2DB}~ograve \u{F2}~ogt \u{29C1}~ohbar \u{29B5}~ohm \u{3A9}\
+    ~oint \u{222E}~olarr \u{21BA}~olcir \u{29BE}~olcross \u{29BB}~oline \u{203E}~olt \u{29C0}\
+    ~omacr \u{14D}~omega \u{3C9}~omicron \u{3BF}~omid \u{29B6}~ominus \u{2296}~oopf \u{1D560}\
+    ~opar \u{29B7}~operp \u{29B9}~oplus \u{2295}~or \u{2228}~orarr \u{21BB}~ord \u{2A5D}~order \u{2134}\
+    ~orderof \u{2134}~ordf \u{AA}~ordm \u{BA}~origof \u{22B6}~oror \u{2A56}~orslope \u{2A57}\
+    ~orv \u{2A5B}~oscr \u{2134}~oslash \u{F8}~osol \u{2298}~otilde \u{F5}~otimes \u{2297}\
+    ~otimesas \u{2A36}~ouml \u{F6}~ovbar \u{233D}~par \u{2225}~para \u{B6}~parallel \u{2225}\
+    ~parsim \u{2AF3}~parsl \u{2AFD}~part \u{2202}~pcy \u{43F}~percnt %~period .~permil \u{2030}\
+    ~perp \u{22A5}~pertenk \u{2031}~pfr \u{1D52D}~phi \u{3C6}~phiv \u{3D5}~phmmat \u{2133}\
+    ~phone \u{260E}~pi \u{3C0}~pitchfork \u{22D4}~piv \u{3D6}~planck \u{210F}~planckh \u{210E}\
+    ~plankv \u{210F}~plus +~plusacir \u{2A23}~plusb \u{229E}~pluscir \u{2A22}~plusdo \u{2214}\
+    ~plusdu \u{2A25}~pluse \u{2A72}~plusmn \u{B1}~plussim \u{2A26}~plustwo \u{2A27}~pm \u{B1}\
+    ~pointint \u{2A15}~popf \u{1D561}~pound \u{A3}~pr \u{227A}~prE \u{2AB3}~prap \u{2AB7}~prcue \u{227C}\
+    ~pre \u{2AAF}~prec \u{227A}~precapprox \u{2AB7}~preccurlyeq \u{227C}~preceq \u{2AAF}\
+    ~precnapprox \u{2AB9}~precneqq \u{2AB5}~precnsim \u{22E8}~precsim \u{227E}~prime \u{2032}\
+    ~primes \u{2119}~prnE \u{2AB5}~prnap \u{2AB9}~prnsim \u{22E8}~prod \u{220F}~profalar \u{232E}\
+    ~profline \u{2312}~profsurf \u{2313}~prop \u{221D}~propto \u{221D}~prsim \u{227E}~prurel \u{22B0}\
+    ~pscr \u{1D4C5}~psi \u{3C8}~puncsp \u{2008}~qfr \u{1D52E}~qint \u{2A0C}~qopf \u{1D562}\
+    ~qprime \u{2057}~qscr \u{1D4C6}~quaternions \u{210D}~quatint \u{2A16}~quest ?~questeq \u{225F}\
+    ~quot \u{22}~rAarr \u{21DB}~rArr \u{21D2}~rAtail \u{291C}~rBarr \u{290F}~rHar \u{2964}\
+    ~race \u{223D}\u{331}~racute \u{155}~radic \u{221A}~raemptyv \u{29B3}~rang \u{27E9}~rangd \u{2992}\
+    ~range \u{29A5}~rangle \u{27E9}~raquo \u{BB}~rarr \u{2192}~rarrap \u{2975}~rarrb \u{21E5}\
+    ~rarrbfs \u{2920}~rarrc \u{2933}~rarrfs \u{291E}~rarrhk \u{21AA}~rarrlp \u{21AC}~rarrpl \u{2945}\
+    ~rarrsim \u{2974}~rarrtl \u{21A3}~rarrw \u{219D}~ratail \u{291A}~ratio \u{2236}~rationals \u{211A}\
+    ~rbarr \u{290D}~rbbrk \u{2773}~rbrace }~rbrack ]~rbrke \u{298C}~rbrksld \u{298E}~rbrkslu \u{2990}\
+    ~rcaron \u{159}~rcedil \u{157}~rceil \u{2309}~rcub }~rcy \u{440}~rdca \u{2937}~rdldhar \u{2969}\
+    ~rdquo \u{201D}~rdquor \u{201D}~rdsh \u{21B3}~real \u{211C}~realine \u{211B}~realpart \u{211C}\
+    ~reals \u{211D}~rect \u{25AD}~reg \u{AE}~rfisht \u{297D}~rfloor \u{230B}~rfr \u{1D52F}\
+    ~rhard \u{21C1}~rharu \u{21C0}~rharul \u{296C}~rho \u{3C1}~rhov \u{3F1}~rightarrow \u{2192}\
+    ~rightarrowtail \u{21A3}~rightharpoondown \u{21C1}~rightharpoonup \u{21C0}~rightleftarrows \u{21C4}\
+    ~rightleftharpoons \u{21CC}~rightrightarrows \u{21C9}~rightsquigarrow \u{219D}\
+    ~rightthreetimes \u{22CC}~ring \u{2DA}~risingdotseq \u{2253}~rlarr \u{21C4}~rlhar \u{21CC}\
+    ~rlm \u{200F}~rmoust \u{23B1}~rmoustache \u{23B1}~rnmid \u{2AEE}~roang \u{27ED}~roarr \u{21FE}\
+    ~robrk \u{27E7}~ropar \u{2986}~ropf \u{1D563}~roplus \u{2A2E}~rotimes \u{2A35}~rpar )\
+    ~rpargt \u{2994}~rppolint \u{2A12}~rrarr \u{21C9}~rsaquo \u{203A}~rscr \u{1D4C7}~rsh \u{21B1}~rsqb ]\
+    ~rsquo \u{2019}~rsquor \u{2019}~rthree \u{22CC}~rtimes \u{22CA}~rtri \u{25B9}~rtrie \u{22B5}\
+    ~rtrif \u{25B8}~rtriltri \u{29CE}~ruluhar \u{2968}~rx \u{211E}~sacute \u{15B}~sbquo \u{201A}\
+    ~sc \u{227B}~scE \u{2AB4}~scap \u{2AB8}~scaron \u{161}~sccue \u{227D}~sce \u{2AB0}~scedil \u{15F}\
+    ~scirc \u{15D}~scnE \u{2AB6}~scnap \u{2ABA}~scnsim \u{22E9}~scpolint \u{2A13}~scsim \u{227F}\
+    ~scy \u{441}~sdot \u{22C5}~sdotb \u{22A1}~sdote \u{2A66}~seArr \u{21D8}~searhk \u{2925}\
+    ~searr \u{2198}~searrow \u{2198}~sect \u{A7}~semi ;~seswar \u{2929}~setminus \u{2216}~setmn \u{2216}\
+    ~sext \u{2736}~sfr \u{1D530}~sfrown \u{2322}~sharp \u{266F}~shchcy \u{449}~shcy \u{448}\
+    ~shortmid \u{2223}~shortparallel \u{2225}~shy \u{AD}~sigma \u{3C3}~sigmaf \u{3C2}~sigmav \u{3C2}\
+    ~sim \u{223C}~simdot \u{2A6A}~sime \u{2243}~simeq \u{2243}~simg \u{2A9E}~simgE \u{2AA0}\
+    ~siml \u{2A9D}~simlE \u{2A9F}~simne \u{2246}~simplus \u{2A24}~simrarr \u{2972}~slarr \u{2190}\
+    ~smallsetminus \u{2216}~smashp \u{2A33}~smeparsl \u{29E4}~smid \u{2223}~smile \u{2323}~smt \u{2AAA}\
+    ~smte \u{2AAC}~smtes \u{2AAC}\u{FE00}~softcy \u{44C}~sol /~solb \u{29C4}~solbar \u{233F}\
+    ~sopf \u{1D564}~spades \u{2660}~spadesuit \u{2660}~spar \u{2225}~sqcap \u{2293}\
+    ~sqcaps \u{2293}\u{FE00}~sqcup \u{2294}~sqcups \u{2294}\u{FE00}~sqsub \u{228F}~sqsube \u{2291}\
+    ~sqsubset \u{228F}~sqsubseteq \u{2291}~sqsup \u{2290}~sqsupe \u{2292}~sqsupset \u{2290}\
+    ~sqsupseteq \u{2292}~squ \u{25A1}~square \u{25A1}~squarf \u{25AA}~squf \u{25AA}~srarr \u{2192}\
+    ~sscr \u{1D4C8}~ssetmn \u{2216}~ssmile \u{2323}~sstarf \u{22C6}~star \u{2606}~starf \u{2605}\
+    ~straightepsilon \u{3F5}~straightphi \u{3D5}~strns \u{AF}~sub \u{2282}~subE \u{2AC5}~subdot \u{2ABD}\
+    ~sube \u{2286}~subedot \u{2AC3}~submult \u{2AC1}~subnE \u{2ACB}~subne \u{228A}~subplus \u{2ABF}\
+    ~subrarr \u{2979}~subset \u{2282}~subseteq \u{2286}~subseteqq \u{2AC5}~subsetneq \u{228A}\
+    ~subsetneqq \u{2ACB}~subsim \u{2AC7}~subsub \u{2AD5}~subsup \u{2AD3}~succ \u{227B}\
+    ~succapprox \u{2AB8}~succcurlyeq \u{227D}~succeq \u{2AB0}~succnapprox \u{2ABA}~succneqq \u{2AB6}\
+    ~succnsim \u{22E9}~succsim \u{227F}~sum \u{2211}~sung \u{266A}~sup \u{2283}~sup1 \u{B9}~sup2 \u{B2}\
+    ~sup3 \u{B3}~supE \u{2AC6}~supdot \u{2ABE}~supdsub \u{2AD8}~supe \u{2287}~supedot \u{2AC4}\
+    ~suphsol \u{27C9}~suphsub \u{2AD7}~suplarr \u{297B}~supmult \u{2AC2}~supnE \u{2ACC}~supne \u{228B}\
+    ~supplus \u{2AC0}~supset \u{2283}~supseteq \u{2287}~supseteqq \u{2AC6}~supsetneq \u{228B}\
+    ~supsetneqq \u{2ACC}~supsim \u{2AC8}~supsub \u{2AD4}~supsup \u{2AD6}~swArr \u{21D9}~swarhk \u{2926}\
+    ~swarr \u{2199}~swarrow \u{2199}~swnwar \u{292A}~szlig \u{DF}~target \u{2316}~tau \u{3C4}\
+    ~tbrk \u{23B4}~tcaron \u{165}~tcedil \u{163}~tcy \u{442}~tdot \u{20DB}~telrec \u{2315}~tfr \u{1D531}\
+    ~there4 \u{2234}~therefore \u{2234}~theta \u{3B8}~thetasym \u{3D1}~thetav \u{3D1}\
+    ~thickapprox \u{2248}~thicksim \u{223C}~thinsp \u{2009}~thkap \u{2248}~thksim \u{223C}~thorn \u{FE}\
+    ~tilde \u{2DC}~times \u{D7}~timesb \u{22A0}~timesbar \u{2A31}~timesd \u{2A30}~tint \u{222D}\
+    ~toea \u{2928}~top \u{22A4}~topbot \u{2336}~topcir \u{2AF1}~topf \u{1D565}~topfork \u{2ADA}\
+    ~tosa \u{2929}~tprime \u{2034}~trade \u{2122}~triangle \u{25B5}~triangledown \u{25BF}\
+    ~triangleleft \u{25C3}~trianglelefteq \u{22B4}~triangleq \u{225C}~triangleright \u{25B9}\
+    ~trianglerighteq \u{22B5}~tridot \u{25EC}~trie \u{225C}~triminus \u{2A3A}~triplus \u{2A39}\
+    ~trisb \u{29CD}~tritime \u{2A3B}~trpezium \u{23E2}~tscr \u{1D4C9}~tscy \u{446}~tshcy \u{45B}\
+    ~tstrok \u{167}~twixt \u{226C}~twoheadleftarrow \u{219E}~twoheadrightarrow \u{21A0}~uArr \u{21D1}\
+    ~uHar \u{2963}~uacute \u{FA}~uarr \u{2191}~ubrcy \u{45E}~ubreve \u{16D}~ucirc \u{FB}~ucy \u{443}\
+    ~udarr \u{21C5}~udblac \u{171}~udhar \u{296E}~ufisht \u{297E}~ufr \u{1D532}~ugrave \u{F9}\
+    ~uharl \u{21BF}~uharr \u{21BE}~uhblk \u{2580}~ulcorn \u{231C}~ulcorner \u{231C}~ulcrop \u{230F}\
+    ~ultri \u{25F8}~umacr \u{16B}~uml \u{A8}~uogon \u{173}~uopf \u{1D566}~uparrow \u{2191}\
+    ~updownarrow \u{2195}~upharpoonleft \u{21BF}~upharpoonright \u{21BE}~uplus \u{228E}~upsi \u{3C5}\
+    ~upsih \u{3D2}~upsilon \u{3C5}~upuparrows \u{21C8}~urcorn \u{231D}~urcorner \u{231D}~urcrop \u{230E}\
+    ~uring \u{16F}~urtri \u{25F9}~uscr \u{1D4CA}~utdot \u{22F0}~utilde \u{169}~utri \u{25B5}\
+    ~utrif \u{25B4}~uuarr \u{21C8}~uuml \u{FC}~uwangle \u{29A7}~vArr \u{21D5}~vBar \u{2AE8}\
+    ~vBarv \u{2AE9}~vDash \u{22A8}~vangrt \u{299C}~varepsilon \u{3F5}~varkappa \u{3F0}\
+    ~varnothing \u{2205}~varphi \u{3D5}~varpi \u{3D6}~varpropto \u{221D}~varr \u{2195}~varrho \u{3F1}\
+    ~varsigma \u{3C2}~varsubsetneq \u{228A}\u{FE00}~varsubsetneqq \u{2ACB}\u{FE00}\
+    ~varsupsetneq \u{228B}\u{FE00}~varsupsetneqq \u{2ACC}\u{FE00}~vartheta \u{3D1}\
+    ~vartriangleleft \u{22B2}~vartriangleright \u{22B3}~vcy \u{432}~vdash \u{22A2}~vee \u{2228}\
+    ~veebar \u{22BB}~veeeq \u{225A}~vellip \u{22EE}~verbar |~vert |~vfr \u{1D533}~vltri \u{22B2}\
+    ~vnsub \u{2282}\u{20D2}~vnsup \u{2283}\u{20D2}~vopf \u{1D567}~vprop \u{221D}~vrtri \u{22B3}\
+    ~vscr \u{1D4CB}~vsubnE \u{2ACB}\u{FE00}~vsubne \u{228A}\u{FE00}~vsupnE \u{2ACC}\u{FE00}\
+    ~vsupne \u{228B}\u{FE00}~vzigzag \u{299A}~wcirc \u{175}~wedbar \u{2A5F}~wedge \u{2227}\
+    ~wedgeq \u{2259}~weierp \u{2118}~wfr \u{1D534}~wopf \u{1D568}~wp \u{2118}~wr \u{2240}\
+    ~wreath \u{2240}~wscr \u{1D4CC}~xcap \u{22C2}~xcirc \u{25EF}~xcup \u{22C3}~xdtri \u{25BD}\
+    ~xfr \u{1D535}~xhArr \u{27FA}~xharr \u{27F7}~xi \u{3BE}~xlArr \u{27F8}~xlarr \u{27F5}~xmap \u{27FC}\
+    ~xnis \u{22FB}~xodot \u{2A00}~xopf \u{1D569}~xoplus \u{2A01}~xotime \u{2A02}~xrArr \u{27F9}\
+    ~xrarr \u{27F6}~xscr \u{1D4CD}~xsqcup \u{2A06}~xuplus \u{2A04}~xutri \u{25B3}~xvee \u{22C1}\
+    ~xwedge \u{22C0}~yacute \u{FD}~yacy \u{44F}~ycirc \u{177}~ycy \u{44B}~yen \u{A5}~yfr \u{1D536}\
+    ~yicy \u{457}~yopf \u{1D56A}~yscr \u{1D4CE}~yucy \u{44E}~yuml \u{FF}~zacute \u{17A}~zcaron \u{17E}\
+    ~zcy \u{437}~zdot \u{17C}~zeetrf \u{2128}~zeta \u{3B6}~zfr \u{1D537}~zhcy \u{436}~zigrarr \u{21DD}\
+    ~zopf \u{1D56B}~zscr \u{1D4CF}~zwj \u{200D}~zwnj \u{200C}~
+    """
+    // swiftformat:enable all
+
+    private static func lookupHTML5Entity(
+      in bytes: [UInt8],
+      nameStart: Int,
+      nameEnd: Int,
+      into out: inout [UInt8]
+    ) -> Bool {
+      let targetLen = nameEnd - nameStart
+      guard targetLen >= 2 && targetLen <= 31 else { return false }
+      return html5EntitiesTable.withUTF8Buffer { buf in
+        let n = buf.count
+        var lo = 0
+        var hi = n - 1
+        while lo < hi {
+          let mid = lo + ((hi - lo) >> 1)
+          var recStart = mid
+          while recStart < hi && buf[recStart] != 126 { recStart += 1 }
+          if recStart >= hi {
+            recStart = mid
+            while recStart > lo && buf[recStart] != 126 { recStart -= 1 }
+            if buf[recStart] != 126 || recStart >= hi { return false }
+          }
+          let candStart = recStart + 1
+          if candStart >= hi { return false }
+          var sp = candStart
+          while sp < hi && buf[sp] != 32 { sp += 1 }
+          var recEnd = sp + 1
+          while recEnd < n && buf[recEnd] != 126 { recEnd += 1 }
+
+          let candLen = sp - candStart
+          let minLen = targetLen < candLen ? targetLen : candLen
+          var cmp = 0
+          var k = 0
+          while k < minLen {
+            let a = bytes[nameStart + k]
+            let b = buf[candStart + k]
+            if a != b {
+              cmp = a < b ? -1 : 1
+              break
+            }
+            k += 1
+          }
+          if cmp == 0 {
+            if targetLen < candLen {
+              cmp = -1
+            } else if targetLen > candLen {
+              cmp = 1
+            }
+          }
+          if cmp == 0 {
+            var v = sp + 1
+            while v < recEnd {
+              out.append(buf[v])
+              v += 1
+            }
+            return true
+          } else if cmp < 0 {
+            if recStart == lo { return false }
+            hi = recStart
+          } else {
+            if recEnd <= lo { return false }
+            lo = recEnd
+          }
+        }
+        return false
+      }
+    }
+
+    private static func appendUTF8Scalar(_ codepoint: UInt32, into out: inout [UInt8]) {
+      let cp: UInt32
+      if codepoint == 0 || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
+        cp = 0xFFFD
+      } else {
+        cp = codepoint
+      }
+      if cp <= 0x7F {
+        out.append(UInt8(cp))
+      } else if cp <= 0x7FF {
+        out.append(UInt8(0xC0 | (cp >> 6)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+      } else if cp <= 0xFFFF {
+        out.append(UInt8(0xE0 | (cp >> 12)))
+        out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+      } else {
+        out.append(UInt8(0xF0 | (cp >> 18)))
+        out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+        out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        out.append(UInt8(0x80 | (cp & 0x3F)))
+      }
+    }
+
+    /// Decodes a CommonMark §2.5 numeric or HTML5 named character reference
+    /// beginning at `bytes[start] == '&'` (`F31`). Returns the index past `;` on match.
+    private static func decodeCharacterReference(
+      in bytes: [UInt8],
+      at start: Int,
+      end: Int,
+      into out: inout [UInt8]
+    ) -> Int? {
+      guard start + 2 < end, bytes[start] == 38 /* '&' */ else { return nil }
+      if bytes[start + 1] == 35 /* '#' */ {
+        if start + 3 < end && (bytes[start + 2] == 120 /* 'x' */ || bytes[start + 2] == 88 /* 'X' */) {
+          var p = start + 3
+          var val: UInt32 = 0
+          var digits = 0
+          while p < end && digits < 6 {
+            let b = bytes[p]
+            let hv = hexVal(b)
+            if hv < 0 { break }
+            val = (val << 4) | UInt32(hv)
+            digits += 1
+            p += 1
+          }
+          guard digits >= 1 && p < end && bytes[p] == 59 /* ';' */ else { return nil }
+          appendUTF8Scalar(val, into: &out)
+          return p + 1
+        } else {
+          var p = start + 2
+          var val: UInt32 = 0
+          var digits = 0
+          while p < end && digits < 7 {
+            let b = bytes[p]
+            guard b >= 48 && b <= 57 else { break }
+            if val < 0x110000 {
+              val = val * 10 + UInt32(b - 48)
+            }
+            digits += 1
+            p += 1
+          }
+          guard digits >= 1 && p < end && bytes[p] == 59 /* ';' */ else { return nil }
+          appendUTF8Scalar(val, into: &out)
+          return p + 1
+        }
+      } else {
+        var p = start + 1
+        let limit = min(end, start + 1 + 32)
+        while p < limit {
+          let b = bytes[p]
+          let isAlphaNum =
+            (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+          if !isAlphaNum { break }
+          p += 1
+        }
+        guard p > start + 2 && p < end && bytes[p] == 59 /* ';' */ else { return nil }
+        if lookupHTML5Entity(in: bytes, nameStart: start + 1, nameEnd: p, into: &out) {
+          return p + 1
+        }
+        return nil
+      }
+    }
+
+    /// Single-pass CommonMark §2.4 backslash-escape + §2.5 character-reference
+    /// decoder (WASI-safe, shared across destinations, titles, info strings, and server heading checks).
+    static func unescapeMarkdownText(_ bytes: [UInt8]) -> String {
       var out: [UInt8] = []
       out.reserveCapacity(bytes.count)
-      var idx = bytes.startIndex
-      let end = bytes.endIndex
+      var idx = 0
+      let end = bytes.count
       while idx < end {
         let b = bytes[idx]
         if b == 92 /* '\' */, idx + 1 < end, isASCIIPunctuation(bytes[idx + 1]) {
           out.append(bytes[idx + 1])
           idx += 2
+        } else if b == 38 /* '&' */,
+          let nextIdx = decodeCharacterReference(in: bytes, at: idx, end: end, into: &out)
+        {
+          idx = nextIdx
         } else {
           out.append(b)
           idx += 1
@@ -2112,12 +4016,368 @@ extension MarkdownRenderer {
       return String(decoding: out, as: UTF8.self)
     }
 
-    private static func renderInlines(_ text: String, depth: Int = 0) -> String {
-      if depth >= maxClientDepth { return escapeClientHTML(text) }
-      let bytes = Array(text.utf8)
-      func slice(_ start: Int, _ end: Int) -> String {
-        String(decoding: bytes[start..<end], as: UTF8.self)
+    private static func unescapeMarkdownDestination(_ bytes: ArraySlice<UInt8>) -> String {
+      unescapeMarkdownText(Array(bytes))
+    }
+
+    private static func renderClientImageFigure(
+      src: String,
+      alt: String,
+      title: String?,
+      imagePolicy: ImagePolicy
+    ) -> String {
+      let source = normalizeDestination(src)
+      let caption = splitMediaCaption(alt)
+      let description = caption.description
+      let attribution = caption.attribution
+      let hasTitle: Bool
+      let titleText: String
+      if let t = title, !stringIsEmpty(t) {
+        hasTitle = true
+        titleText = t
+      } else {
+        hasTitle = false
+        titleText = ""
       }
+      let safe = isSafeDestination(source, allowMailto: false)
+      let remote = safe && isRemoteURL(source)
+
+      var out: [UInt8] = []
+      func append(_ s: String) { out.append(contentsOf: s.utf8) }
+
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let label = stringIsEmpty(description) ? "External image" : description
+          var linkBuf: [UInt8] = []
+          linkBuf.append(contentsOf: "<a href=\"".utf8)
+          linkBuf.append(contentsOf: escapeClientAttr(source).utf8)
+          linkBuf.append(contentsOf: "\"".utf8)
+          if hasTitle {
+            linkBuf.append(contentsOf: " title=\"".utf8)
+            linkBuf.append(contentsOf: escapeClientAttr(titleText).utf8)
+            linkBuf.append(contentsOf: "\"".utf8)
+          }
+          linkBuf.append(
+            contentsOf: " rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">".utf8
+          )
+          linkBuf.append(contentsOf: escapeClientHTML(label).utf8)
+          linkBuf.append(contentsOf: "</a>".utf8)
+          let hasAttribution: Bool
+          if let _ = attribution { hasAttribution = true } else { hasAttribution = false }
+          if stringIsEmpty(description) && !hasAttribution {
+            append("<p>")
+            out.append(contentsOf: linkBuf)
+            append("</p>\n")
+          } else {
+            append("<figure class=\"article-image\">")
+            out.append(contentsOf: linkBuf)
+            append("<figcaption>")
+            if !stringIsEmpty(description) {
+              append(escapeClientHTML(description))
+            }
+            if let attr = attribution {
+              if !stringIsEmpty(description) { append("<br>") }
+              append("<i>")
+              append(escapeClientHTML(attr))
+              append("</i>")
+            }
+            append("</figcaption></figure>\n")
+          }
+          return String(decoding: out, as: UTF8.self)
+        case .allowRemoteNoReferrer:
+          break
+        }
+      }
+
+      append("<figure class=\"article-image\">")
+      if safe {
+        append("<img src=\"")
+        append(escapeClientAttr(source))
+        append("\" alt=\"")
+        append(escapeClientAttr(description))
+        append("\"")
+        if hasTitle {
+          append(" title=\"")
+          append(escapeClientAttr(titleText))
+          append("\"")
+        }
+        if remote {
+          append(" referrerpolicy=\"no-referrer\"")
+        }
+        append(" />")
+      }
+      let hasAttr: Bool
+      if let _ = attribution { hasAttr = true } else { hasAttr = false }
+      if !stringIsEmpty(description) || hasAttr {
+        append("<figcaption>")
+        if !stringIsEmpty(description) {
+          append(escapeClientHTML(description))
+        }
+        if let attr = attribution {
+          if !stringIsEmpty(description) { append("<br>") }
+          append("<i>")
+          append(escapeClientHTML(attr))
+          append("</i>")
+        }
+        append("</figcaption>")
+      }
+      append("</figure>\n")
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func renderClientInlineImage(
+      src: String,
+      alt: String,
+      title: String?,
+      imagePolicy: ImagePolicy,
+      insideLink: Bool
+    ) -> String {
+      let source = normalizeDestination(src)
+      guard isSafeDestination(source, allowMailto: false) else { return "" }
+      let hasTitle: Bool
+      let titleText: String
+      if let t = title, !stringIsEmpty(t) {
+        hasTitle = true
+        titleText = t
+      } else {
+        hasTitle = false
+        titleText = ""
+      }
+      let remote = isRemoteURL(source)
+      var out: [UInt8] = []
+      func append(_ s: String) { out.append(contentsOf: s.utf8) }
+
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let trimmedAlt = stringTrim(alt)
+          let label = stringIsEmpty(trimmedAlt) ? "External image" : trimmedAlt
+          if insideLink {
+            append("<span class=\"markdown-external-image\">")
+            append(escapeClientHTML(label))
+            append("</span>")
+          } else {
+            append("<a href=\"")
+            append(escapeClientAttr(source))
+            append("\"")
+            if hasTitle {
+              append(" title=\"")
+              append(escapeClientAttr(titleText))
+              append("\"")
+            }
+            append(" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">")
+            append(escapeClientHTML(label))
+            append("</a>")
+          }
+          return String(decoding: out, as: UTF8.self)
+        case .allowRemoteNoReferrer:
+          append("<img src=\"")
+          append(escapeClientAttr(source))
+          append("\" alt=\"")
+          append(escapeClientAttr(alt))
+          append("\"")
+          if hasTitle {
+            append(" title=\"")
+            append(escapeClientAttr(titleText))
+            append("\"")
+          }
+          append(" referrerpolicy=\"no-referrer\" />")
+          return String(decoding: out, as: UTF8.self)
+        }
+      }
+
+      append("<img src=\"")
+      append(escapeClientAttr(source))
+      append("\" alt=\"")
+      append(escapeClientAttr(alt))
+      append("\"")
+      if hasTitle {
+        append(" title=\"")
+        append(escapeClientAttr(titleText))
+        append("\"")
+      }
+      append(" />")
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func renderClientVideoFigure(
+      src: String,
+      caption rawCaption: String,
+      title: String?,
+      imagePolicy: ImagePolicy
+    ) -> String {
+      let source = normalizeDestination(src)
+      let caption = splitMediaCaption(rawCaption)
+      let description = caption.description
+      let attribution = caption.attribution
+      let hasTitle: Bool
+      let titleText: String
+      if let t = title, !stringIsEmpty(t) {
+        hasTitle = true
+        titleText = t
+      } else {
+        hasTitle = false
+        titleText = ""
+      }
+      let safe = isSafeDestination(source, allowMailto: false)
+      let remote = safe && isRemoteURL(source)
+
+      var out: [UInt8] = []
+      func append(_ s: String) { out.append(contentsOf: s.utf8) }
+
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let label = stringIsEmpty(description) ? "External video" : description
+          var linkBuf: [UInt8] = []
+          linkBuf.append(contentsOf: "<a href=\"".utf8)
+          linkBuf.append(contentsOf: escapeClientAttr(source).utf8)
+          linkBuf.append(contentsOf: "\"".utf8)
+          if hasTitle {
+            linkBuf.append(contentsOf: " title=\"".utf8)
+            linkBuf.append(contentsOf: escapeClientAttr(titleText).utf8)
+            linkBuf.append(contentsOf: "\"".utf8)
+          }
+          linkBuf.append(
+            contentsOf: " rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-video\">".utf8
+          )
+          linkBuf.append(contentsOf: escapeClientHTML(label).utf8)
+          linkBuf.append(contentsOf: "</a>".utf8)
+          let hasAttribution: Bool
+          if let _ = attribution { hasAttribution = true } else { hasAttribution = false }
+          if stringIsEmpty(description) && !hasAttribution {
+            append("<p>")
+            out.append(contentsOf: linkBuf)
+            append("</p>\n")
+          } else {
+            append("<figure class=\"article-video\">")
+            out.append(contentsOf: linkBuf)
+            append("<figcaption>")
+            if !stringIsEmpty(description) {
+              append(escapeClientHTML(description))
+            }
+            if let attr = attribution {
+              if !stringIsEmpty(description) { append("<br>") }
+              append("<i>")
+              append(escapeClientHTML(attr))
+              append("</i>")
+            }
+            append("</figcaption></figure>\n")
+          }
+          return String(decoding: out, as: UTF8.self)
+        case .allowRemoteNoReferrer:
+          break
+        }
+      }
+
+      append("<figure class=\"article-video\">")
+      if safe {
+        append("<video controls src=\"")
+        append(escapeClientAttr(source))
+        append("\"")
+        if hasTitle {
+          append(" title=\"")
+          append(escapeClientAttr(titleText))
+          append("\"")
+        }
+        append("></video>")
+      }
+      let hasAttr: Bool
+      if let _ = attribution { hasAttr = true } else { hasAttr = false }
+      if !stringIsEmpty(description) || hasAttr {
+        append("<figcaption>")
+        if !stringIsEmpty(description) {
+          append(escapeClientHTML(description))
+        }
+        if let attr = attribution {
+          if !stringIsEmpty(description) { append("<br>") }
+          append("<i>")
+          append(escapeClientHTML(attr))
+          append("</i>")
+        }
+        append("</figcaption>")
+      }
+      append("</figure>\n")
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func renderClientInlineVideo(
+      src: String,
+      caption: String,
+      title: String?,
+      imagePolicy: ImagePolicy,
+      insideLink: Bool
+    ) -> String {
+      let source = normalizeDestination(src)
+      guard isSafeDestination(source, allowMailto: false) else { return "" }
+      let hasTitle: Bool
+      let titleText: String
+      if let t = title, !stringIsEmpty(t) {
+        hasTitle = true
+        titleText = t
+      } else {
+        hasTitle = false
+        titleText = ""
+      }
+      let remote = isRemoteURL(source)
+      var out: [UInt8] = []
+      func append(_ s: String) { out.append(contentsOf: s.utf8) }
+
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let trimmed = stringTrim(caption)
+          let label = stringIsEmpty(trimmed) ? "External video" : trimmed
+          if insideLink {
+            append("<span class=\"markdown-external-video\">")
+            append(escapeClientHTML(label))
+            append("</span>")
+          } else {
+            append("<a href=\"")
+            append(escapeClientAttr(source))
+            append("\"")
+            if hasTitle {
+              append(" title=\"")
+              append(escapeClientAttr(titleText))
+              append("\"")
+            }
+            append(" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-video\">")
+            append(escapeClientHTML(label))
+            append("</a>")
+          }
+          return String(decoding: out, as: UTF8.self)
+        case .allowRemoteNoReferrer:
+          break
+        }
+      }
+
+      append("<video controls src=\"")
+      append(escapeClientAttr(source))
+      append("\"")
+      if hasTitle {
+        append(" title=\"")
+        append(escapeClientAttr(titleText))
+        append("\"")
+      }
+      if !stringIsEmpty(caption) {
+        append(" aria-label=\"")
+        append(escapeClientAttr(caption))
+        append("\"")
+      }
+      append("></video>")
+      return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func renderClientInlines(
+      _ text: String,
+      imagePolicy: ImagePolicy,
+      allowStandaloneFigure: Bool,
+      checkboxPrefix: ClientCheckbox = .none,
+      wrapInParagraph: Bool = false
+    ) -> String {
+      let bytes = Array(text.utf8)
+
       func decodeScalarAt(_ pos: Int) -> UInt32? {
         guard pos >= 0, pos < bytes.count else { return nil }
         let b0 = bytes[pos]
@@ -2164,6 +4424,7 @@ extension MarkdownRenderer {
         }
         return (left, right)
       }
+
       var backticks: BacktickIndex? = nil
       func closingBacktick(after minPos: Int, length: Int) -> Int? {
         if let existing = backticks {
@@ -2174,133 +4435,36 @@ extension MarkdownRenderer {
         return built.closingRun(after: minPos, length: length)
       }
 
-      // Phase 1: linear inline tokenization (escapes, code spans, links, emphasis runs, text).
-      var pieces: [ClientInlinePiece] = []
-      var delims: [ClientDelimNode] = []
-
-      // Track remaining unclosed link scans so adversarial inputs never degrade to O(n^2).
-      var noCloseBracket = false
-      var noCloseParen = false
-      var parenScanBudget = bytes.count * 2
-      var nextCloseBracket = -1
-
-      var i = 0
-      while i < bytes.count {
-        let byte = bytes[i]
-        if byte == 92, i + 1 < bytes.count, isASCIIPunctuation(bytes[i + 1]) {
-          pieces.append(.text(i + 1, i + 2))
-          i += 2
-          continue
+      /// CommonMark §6.1 code-span normalization: convert `\n` to space and strip
+      /// a single paired leading/trailing space when content is not all spaces (`F29`).
+      func normalizedCodeSpanBytes(_ start: Int, _ end: Int) -> [UInt8] {
+        let len = end - start
+        if len <= 0 { return [] }
+        var buf: [UInt8] = []
+        buf.reserveCapacity(len)
+        var hasNonSpace = false
+        var p = start
+        while p < end {
+          let b: UInt8 = bytes[p] == 10 ? 32 : bytes[p]
+          if b != 32 { hasNonSpace = true }
+          buf.append(b)
+          p += 1
         }
-        if byte == 96 {
-          var length = 1
-          while i + length < bytes.count, bytes[i + length] == 96 { length += 1 }
-          if let closing = closingBacktick(after: i + length, length: length) {
-            pieces.append(.code(i + length, closing))
-            i = closing + length
-            continue
-          }
-          // Unmatched backtick run: consume the whole run literally per CommonMark.
-          pieces.append(.text(i, i + length))
-          i += length
-          continue
+        if buf.count >= 2 && hasNonSpace && buf[0] == 32 && buf[buf.count - 1] == 32 {
+          return Array(buf[1..<(buf.count - 1)])
         }
-        if byte == 91 && !noCloseBracket && !noCloseParen { // CommonMark §6.3 inline link [label](dest optional-title)
-          var endLabel: Int
-          if nextCloseBracket > i {
-            endLabel = nextCloseBracket
-          } else {
-            endLabel = i + 1
-            while endLabel < bytes.count {
-              if bytes[endLabel] == 92, endLabel + 1 < bytes.count, isASCIIPunctuation(bytes[endLabel + 1]) {
-                endLabel += 2
-                continue
-              }
-              if bytes[endLabel] == 93 { break }
-              endLabel += 1
-            }
-            nextCloseBracket = endLabel
-          }
-          if endLabel >= bytes.count {
-            noCloseBracket = true
-          } else if endLabel + 1 < bytes.count, bytes[endLabel + 1] == 40 {
-            switch parseClientInlineLink(
-              in: bytes, afterOpenParen: endLabel + 2, parenScanBudget: &parenScanBudget)
-            {
-            case .matched(let decodedDestination, let parsedTitle, let closeParenIndex):
-              let renderedLabel = renderInlines(slice(i + 1, endLabel), depth: depth + 1)
-              if isSafeDestination(decodedDestination, allowMailto: true) {
-                var linkBytes: [UInt8] = []
-                linkBytes.append(contentsOf: "<a href=\"".utf8)
-                linkBytes.append(contentsOf: escapeClientAttr(decodedDestination).utf8)
-                linkBytes.append(contentsOf: "\"".utf8)
-                if let title = parsedTitle, !stringIsEmpty(title) {
-                  linkBytes.append(contentsOf: " title=\"".utf8)
-                  linkBytes.append(contentsOf: escapeClientAttr(title).utf8)
-                  linkBytes.append(contentsOf: "\"".utf8)
-                }
-                linkBytes.append(contentsOf: ">".utf8)
-                linkBytes.append(contentsOf: renderedLabel.utf8)
-                linkBytes.append(contentsOf: "</a>".utf8)
-                pieces.append(.raw(String(decoding: linkBytes, as: UTF8.self)))
-              } else {
-                pieces.append(.raw(renderedLabel))
-              }
-              i = closeParenIndex + 1
-              continue
-            case .invalid(let exhaustedOrNoCloseParen):
-              if exhaustedOrNoCloseParen || parenScanBudget <= 0 {
-                noCloseParen = true
-              }
-            }
-          }
-        }
-        if byte == 42 || byte == 95 {
-          var runEnd = i + 1
-          while runEnd < bytes.count, bytes[runEnd] == byte { runEnd += 1 }
-          let runLen = runEnd - i
-          let runFlank = flanking(i, runLen)
-          if !runFlank.opens && !runFlank.closes {
-            pieces.append(.text(i, runEnd))
-          } else {
-            let delimIndex = delims.count
-            let prevIndex = delimIndex - 1
-            if prevIndex >= 0 {
-              delims[prevIndex].next = delimIndex
-            }
-            delims.append(
-              ClientDelimNode(
-                byte: byte,
-                count: runLen,
-                origCount: runLen,
-                canOpen: runFlank.opens,
-                canClose: runFlank.closes,
-                openAfter: [],
-                closeBefore: [],
-                prev: prevIndex,
-                next: -1
-              )
-            )
-            pieces.append(.delim(delimIndex))
-          }
-          i = runEnd
-          continue
-        }
-        // Copy plain text runs in bulk without per-character String allocations.
-        let runStart = i
-        i += 1
-        while i < bytes.count {
-          let b = bytes[i]
-          if b == 92 || b == 96 || b == 91 || b == 42 || b == 95 { break }
-          i += 1
-        }
-        pieces.append(.text(runStart, i))
+        return buf
       }
 
-      // Phase 2: linear CommonMark §6.2 delimiter-stack emphasis resolution.
-      if !delims.isEmpty {
+      var pieces: [ClientInlinePiece] = []
+      var delims: [ClientDelimNode] = []
+      var bracketStack: [ClientBracketEntry] = []
+
+      func resolveEmphasis(from startIdx: Int) {
+        guard startIdx < delims.count else { return }
+        delims[startIdx].prev = -1
         // Indexed by (isStar ? 6 : 0) + (closer.origCount % 3) * 2 + (closer.canOpen ? 1 : 0).
-        var openersBottom = [Int](repeating: -1, count: 12)
+        var openersBottom = [Int](repeating: startIdx - 1, count: 12)
 
         func unlink(_ idx: Int) {
           let p = delims[idx].prev
@@ -2311,7 +4475,7 @@ extension MarkdownRenderer {
           delims[idx].next = -1
         }
 
-        var closer = 0
+        var closer = startIdx
         while closer != -1 {
           guard delims[closer].canClose && delims[closer].count > 0 else {
             closer = delims[closer].next
@@ -2357,10 +4521,9 @@ extension MarkdownRenderer {
 
             let oCount = delims[matchedOpener].count
             let cCount = delims[closer].count
-            // Consume 2 (<strong>) when both sides have >= 2 delimiters, except when both counts
-            // are odd so `***bold italic***` nests inner <em> inside outer <strong>.
-            let useDelims =
-              (oCount >= 2 && cCount >= 2 && !(oCount % 2 == 1 && cCount % 2 == 1)) ? 2 : 1
+            // CommonMark 0.31.2 §6.2: consume 2 (<strong>) whenever both opener and closer
+            // have >= 2 delimiters, otherwise 1 (<em>) so `***x***` nests `<em><strong>x</strong></em>` (`F40`).
+            let useDelims = (oCount >= 2 && cCount >= 2) ? 2 : 1
             let tag: UInt8 = useDelims == 2 ? 2 : 1
 
             delims[matchedOpener].count -= useDelims
@@ -2392,14 +4555,8 @@ extension MarkdownRenderer {
         }
       }
 
-      // Phase 3: linear UTF-8 HTML emission.
-      var out: [UInt8] = []
-      out.reserveCapacity(bytes.count + 32)
-      func appendRaw(_ s: String) { out.append(contentsOf: s.utf8) }
-      func appendEscapedSlice(_ start: Int, _ end: Int) {
-        var p = start
-        while p < end {
-          let b = bytes[p]
+      func appendEscapedBytes(_ sliceBytes: [UInt8], into out: inout [UInt8]) {
+        for b in sliceBytes {
           switch b {
           case 38: out.append(contentsOf: [38, 97, 109, 112, 59])       // &amp;
           case 60: out.append(contentsOf: [38, 108, 116, 59])           // &lt;
@@ -2408,38 +4565,415 @@ extension MarkdownRenderer {
           case 39: out.append(contentsOf: [38, 35, 51, 57, 59])         // &#39;
           default: out.append(b)
           }
+        }
+      }
+
+      func appendEscapedRange(_ start: Int, _ end: Int, into out: inout [UInt8]) {
+        var p = start
+        while p < end {
+          let b = bytes[p]
+          switch b {
+          case 38: out.append(contentsOf: [38, 97, 109, 112, 59])
+          case 60: out.append(contentsOf: [38, 108, 116, 59])
+          case 62: out.append(contentsOf: [38, 103, 116, 59])
+          case 34: out.append(contentsOf: [38, 113, 117, 111, 116, 59])
+          case 39: out.append(contentsOf: [38, 35, 51, 57, 59])
+          default: out.append(b)
+          }
           p += 1
         }
       }
 
-      for piece in pieces {
-        switch piece {
-        case .text(let start, let end):
-          appendEscapedSlice(start, end)
-        case .code(let start, let end):
-          appendRaw("<code>")
-          appendEscapedSlice(start, end)
-          appendRaw("</code>")
-        case .raw(let html):
-          appendRaw(html)
-        case .delim(let delimIdx):
-          let d = delims[delimIdx]
-          for tag in d.closeBefore {
-            appendRaw(tag == 2 ? "</strong>" : "</em>")
+      func emitPiecesHTML(from startIdx: Int, to endIdx: Int, insideLink: Bool) -> String {
+        var out: [UInt8] = []
+        var pIdx = startIdx
+        while pIdx < endIdx {
+          switch pieces[pIdx] {
+          case .text(let s, let e):
+            appendEscapedRange(s, e, into: &out)
+          case .code(let s, let e):
+            out.append(contentsOf: "<code>".utf8)
+            appendEscapedBytes(normalizedCodeSpanBytes(s, e), into: &out)
+            out.append(contentsOf: "</code>".utf8)
+          case .literalBytes(let raw):
+            appendEscapedBytes(raw, into: &out)
+          case .lineBreak:
+            out.append(contentsOf: "<br>".utf8)
+          case .link(let html, _):
+            out.append(contentsOf: html.utf8)
+          case .image(let src, let alt, let title):
+            out.append(
+              contentsOf: renderClientInlineImage(
+                src: src, alt: alt, title: title, imagePolicy: imagePolicy, insideLink: insideLink
+              ).utf8
+            )
+          case .video(let src, let caption, let title):
+            out.append(
+              contentsOf: renderClientInlineVideo(
+                src: src, caption: caption, title: title, imagePolicy: imagePolicy, insideLink: insideLink
+              ).utf8
+            )
+          case .delim(let delimIdx):
+            let d = delims[delimIdx]
+            for tag in d.closeBefore {
+              out.append(contentsOf: (tag == 2 ? "</strong>" : "</em>").utf8)
+            }
+            var remaining = d.count
+            while remaining > 0 {
+              out.append(d.byte)
+              remaining -= 1
+            }
+            var openIdx = d.openAfter.count - 1
+            while openIdx >= 0 {
+              out.append(contentsOf: (d.openAfter[openIdx] == 2 ? "<strong>" : "<em>").utf8)
+              openIdx -= 1
+            }
           }
-          var remaining = d.count
-          while remaining > 0 {
-            out.append(d.byte)
-            remaining -= 1
+          pIdx += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+      }
+
+      func extractPlainText(from startIdx: Int, to endIdx: Int) -> String {
+        var out: [UInt8] = []
+        var pIdx = startIdx
+        while pIdx < endIdx {
+          switch pieces[pIdx] {
+          case .text(let s, let e):
+            out.append(contentsOf: bytes[s..<e])
+          case .code(let s, let e):
+            out.append(contentsOf: normalizedCodeSpanBytes(s, e))
+          case .literalBytes(let raw):
+            out.append(contentsOf: raw)
+          case .lineBreak:
+            out.append(10)
+          case .link(_, let plainText):
+            out.append(contentsOf: plainText.utf8)
+          case .image(_, let alt, _):
+            out.append(contentsOf: alt.utf8)
+          case .video(_, let caption, _):
+            out.append(contentsOf: caption.utf8)
+          case .delim(let delimIdx):
+            let d = delims[delimIdx]
+            var remaining = d.count
+            while remaining > 0 {
+              out.append(d.byte)
+              remaining -= 1
+            }
           }
-          var openIdx = d.openAfter.count - 1
-          while openIdx >= 0 {
-            appendRaw(d.openAfter[openIdx] == 2 ? "<strong>" : "<em>")
-            openIdx -= 1
+          pIdx += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+      }
+
+      // Phase 1: linear inline tokenization with balanced bracket stack (`F29`, `F30`, `F31`, `F35`, `F41`).
+      var noCloseParen = false
+      let budgetMul = bytes.count.multipliedReportingOverflow(by: 2)
+      var parenScanBudget = budgetMul.overflow ? Int.max : budgetMul.partialValue
+
+      var i = 0
+      while i < bytes.count {
+        let byte = bytes[i]
+        if byte == 92 /* '\' */ {
+          if i + 1 < bytes.count && isASCIIPunctuation(bytes[i + 1]) {
+            pieces.append(.literalBytes([bytes[i + 1]]))
+            i += 2
+            continue
           }
+          if i + 1 < bytes.count && bytes[i + 1] == 10 {
+            pieces.append(.lineBreak)
+            i += 2
+            while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+            continue
+          }
+          pieces.append(.text(i, i + 1))
+          i += 1
+          continue
+        }
+        if byte == 10 /* '\n' */ {
+          // Strip trailing ASCII spaces from the immediately preceding plain-text piece before `<br>`.
+          if let last = pieces.last, case .text(let s, var e) = last {
+            while e > s && bytes[e - 1] == 32 { e -= 1 }
+            if e == s {
+              pieces.removeLast()
+            } else {
+              pieces[pieces.count - 1] = .text(s, e)
+            }
+          }
+          pieces.append(.lineBreak)
+          i += 1
+          while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9) { i += 1 }
+          continue
+        }
+        if byte == 96 /* '`' */ {
+          var length = 1
+          while i + length < bytes.count, bytes[i + length] == 96 { length += 1 }
+          if let closing = closingBacktick(after: i + length, length: length) {
+            pieces.append(.code(i + length, closing))
+            i = closing + length
+            continue
+          }
+          pieces.append(.text(i, i + length))
+          i += length
+          continue
+        }
+        if byte == 38 /* '&' */ {
+          var decoded: [UInt8] = []
+          if let nextIdx = decodeCharacterReference(in: bytes, at: i, end: bytes.count, into: &decoded) {
+            pieces.append(.literalBytes(decoded))
+            i = nextIdx
+            continue
+          }
+          pieces.append(.text(i, i + 1))
+          i += 1
+          continue
+        }
+        if byte == 33 /* '!' */, i + 1 < bytes.count, bytes[i + 1] == 91 /* '[' */ {
+          if bracketStack.count < maxClientBracketDepth {
+            bracketStack.append(
+              ClientBracketEntry(
+                kind: .image,
+                pieceIndex: pieces.count,
+                delimIndex: delims.count,
+                active: true
+              )
+            )
+          }
+          pieces.append(.text(i, i + 2))
+          i += 2
+          continue
+        }
+        if byte == 64 /* '@' */, i + 1 < bytes.count, bytes[i + 1] == 91 /* '[' */ {
+          if bracketStack.count < maxClientBracketDepth {
+            bracketStack.append(
+              ClientBracketEntry(
+                kind: .video,
+                pieceIndex: pieces.count,
+                delimIndex: delims.count,
+                active: true
+              )
+            )
+          }
+          pieces.append(.text(i, i + 2))
+          i += 2
+          continue
+        }
+        if byte == 91 /* '[' */ {
+          if bracketStack.count < maxClientBracketDepth {
+            bracketStack.append(
+              ClientBracketEntry(
+                kind: .link,
+                pieceIndex: pieces.count,
+                delimIndex: delims.count,
+                active: true
+              )
+            )
+          }
+          pieces.append(.text(i, i + 1))
+          i += 1
+          continue
+        }
+        if byte == 93 /* ']' */ {
+          if !bracketStack.isEmpty {
+            let opener = bracketStack.removeLast()
+            if opener.active && !noCloseParen && i + 1 < bytes.count && bytes[i + 1] == 40 /* '(' */ {
+              switch parseClientInlineLink(
+                in: bytes, afterOpenParen: i + 2, parenScanBudget: &parenScanBudget)
+              {
+              case .matched(let decodedDestination, let parsedTitle, let closeParenIndex):
+                resolveEmphasis(from: opener.delimIndex)
+                switch opener.kind {
+                case .link:
+                  let isSafeLink = isSafeDestination(decodedDestination, allowMailto: true)
+                  let renderedLabel = emitPiecesHTML(
+                    from: opener.pieceIndex + 1, to: pieces.count, insideLink: isSafeLink)
+                  let plainLabel = extractPlainText(
+                    from: opener.pieceIndex + 1, to: pieces.count)
+                  pieces.removeSubrange(opener.pieceIndex...)
+                  if opener.delimIndex < delims.count {
+                    delims.removeSubrange(opener.delimIndex...)
+                    if opener.delimIndex > 0 {
+                      delims[opener.delimIndex - 1].next = -1
+                    }
+                  }
+                  let linkHTML: String
+                  if isSafeLink {
+                    var linkBytes: [UInt8] = []
+                    linkBytes.append(contentsOf: "<a href=\"".utf8)
+                    linkBytes.append(contentsOf: escapeClientAttr(decodedDestination).utf8)
+                    linkBytes.append(contentsOf: "\"".utf8)
+                    if let title = parsedTitle, !stringIsEmpty(title) {
+                      linkBytes.append(contentsOf: " title=\"".utf8)
+                      linkBytes.append(contentsOf: escapeClientAttr(title).utf8)
+                      linkBytes.append(contentsOf: "\"".utf8)
+                    }
+                    linkBytes.append(contentsOf: ">".utf8)
+                    linkBytes.append(contentsOf: renderedLabel.utf8)
+                    linkBytes.append(contentsOf: "</a>".utf8)
+                    linkHTML = String(decoding: linkBytes, as: UTF8.self)
+                  } else {
+                    linkHTML = renderedLabel
+                  }
+                  pieces.append(.link(html: linkHTML, plainText: plainLabel))
+                  // CommonMark §6.3: links may not contain other links; deactivate outer link/video openers (`F30`, `F41`).
+                  var bIdx = bracketStack.count - 1
+                  while bIdx >= 0 {
+                    switch bracketStack[bIdx].kind {
+                    case .link, .video:
+                      if !bracketStack[bIdx].active { bIdx = -1; break }
+                      bracketStack[bIdx].active = false
+                    case .image:
+                      break
+                    }
+                    bIdx -= 1
+                  }
+                case .image:
+                  let plainAlt = extractPlainText(from: opener.pieceIndex + 1, to: pieces.count)
+                  pieces.removeSubrange(opener.pieceIndex...)
+                  if opener.delimIndex < delims.count {
+                    delims.removeSubrange(opener.delimIndex...)
+                    if opener.delimIndex > 0 {
+                      delims[opener.delimIndex - 1].next = -1
+                    }
+                  }
+                  pieces.append(.image(src: decodedDestination, alt: plainAlt, title: parsedTitle))
+                case .video:
+                  let plainCaption = extractPlainText(from: opener.pieceIndex + 1, to: pieces.count)
+                  pieces.removeSubrange(opener.pieceIndex...)
+                  if opener.delimIndex < delims.count {
+                    delims.removeSubrange(opener.delimIndex...)
+                    if opener.delimIndex > 0 {
+                      delims[opener.delimIndex - 1].next = -1
+                    }
+                  }
+                  pieces.append(.video(src: decodedDestination, caption: plainCaption, title: parsedTitle))
+                  var vIdx = bracketStack.count - 1
+                  while vIdx >= 0 {
+                    switch bracketStack[vIdx].kind {
+                    case .link, .video:
+                      if !bracketStack[vIdx].active { vIdx = -1; break }
+                      bracketStack[vIdx].active = false
+                    case .image:
+                      break
+                    }
+                    vIdx -= 1
+                  }
+                }
+                i = closeParenIndex + 1
+                continue
+              case .invalid(let exhaustedOrNoCloseParen):
+                if exhaustedOrNoCloseParen || parenScanBudget <= 0 {
+                  noCloseParen = true
+                }
+              }
+            }
+          }
+          pieces.append(.text(i, i + 1))
+          i += 1
+          continue
+        }
+        if byte == 42 || byte == 95 {
+          var runEnd = i + 1
+          while runEnd < bytes.count, bytes[runEnd] == byte { runEnd += 1 }
+          let runLen = runEnd - i
+          let runFlank = flanking(i, runLen)
+          if !runFlank.opens && !runFlank.closes {
+            pieces.append(.text(i, runEnd))
+          } else {
+            let delimIndex = delims.count
+            let prevIndex = delimIndex - 1
+            if prevIndex >= 0 {
+              delims[prevIndex].next = delimIndex
+            }
+            delims.append(
+              ClientDelimNode(
+                byte: byte,
+                count: runLen,
+                origCount: runLen,
+                canOpen: runFlank.opens,
+                canClose: runFlank.closes,
+                openAfter: [],
+                closeBefore: [],
+                prev: prevIndex,
+                next: -1
+              )
+            )
+            pieces.append(.delim(delimIndex))
+          }
+          i = runEnd
+          continue
+        }
+        // Copy plain text runs in bulk without per-character String allocations.
+        let runStart = i
+        i += 1
+        while i < bytes.count {
+          let b = bytes[i]
+          if b == 92 || b == 96 || b == 91 || b == 93 || b == 38 || b == 42 || b == 95 || b == 10 {
+            break
+          }
+          if (b == 33 || b == 64) && i + 1 < bytes.count && bytes[i + 1] == 91 {
+            break
+          }
+          i += 1
+        }
+        pieces.append(.text(runStart, i))
+      }
+
+      // Phase 2: resolve remaining top-level emphasis delimiters.
+      resolveEmphasis(from: 0)
+
+      // Phase 3: standalone image/video figure shortcut or normal HTML emission.
+      func checkboxBytes(_ cb: ClientCheckbox, trailingSpace: Bool) -> [UInt8] {
+        var cbOut: [UInt8] = []
+        switch cb {
+        case .none:
+          return cbOut
+        case .checked:
+          cbOut.append(contentsOf: "<input type=\"checkbox\" disabled checked>".utf8)
+        case .unchecked:
+          cbOut.append(contentsOf: "<input type=\"checkbox\" disabled>".utf8)
+        }
+        if trailingSpace {
+          cbOut.append(32)
+        }
+        return cbOut
+      }
+
+      if allowStandaloneFigure && pieces.count == 1 {
+        switch pieces[0] {
+        case .image(let src, let alt, let title):
+          let cb = checkboxBytes(checkboxPrefix, trailingSpace: true)
+          let fig = renderClientImageFigure(src: src, alt: alt, title: title, imagePolicy: imagePolicy)
+          if cb.isEmpty { return fig }
+          var combined = cb
+          combined.append(contentsOf: fig.utf8)
+          return String(decoding: combined, as: UTF8.self)
+        case .video(let src, let caption, let title):
+          let cb = checkboxBytes(checkboxPrefix, trailingSpace: true)
+          let fig = renderClientVideoFigure(src: src, caption: caption, title: title, imagePolicy: imagePolicy)
+          if cb.isEmpty { return fig }
+          var combined = cb
+          combined.append(contentsOf: fig.utf8)
+          return String(decoding: combined, as: UTF8.self)
+        default:
+          break
         }
       }
-      return String(decoding: out, as: UTF8.self)
+
+      let bodyHTML = emitPiecesHTML(from: 0, to: pieces.count, insideLink: false)
+      var finalOut: [UInt8] = []
+      if wrapInParagraph {
+        finalOut.append(contentsOf: "<p>".utf8)
+      }
+      let cb = checkboxBytes(checkboxPrefix, trailingSpace: !pieces.isEmpty)
+      if !cb.isEmpty {
+        finalOut.append(contentsOf: cb)
+      }
+      finalOut.append(contentsOf: bodyHTML.utf8)
+      if wrapInParagraph {
+        finalOut.append(contentsOf: "</p>\n".utf8)
+      }
+      return String(decoding: finalOut, as: UTF8.self)
     }
 
     private static func escapeClientHTML(_ string: String) -> String {
@@ -2472,61 +5006,35 @@ extension MarkdownRenderer {
   private struct HTMLVisitor: MarkupWalker {
     var html = ""
     let imagePolicy: MarkdownRenderer.ImagePolicy
+    let sourceIndex: MarkdownRenderer.ServerSourceIndex
     var codeBlock: ((String, String) -> String)?
     private var skipPrefix: String?
     private var linkDepth = 0
+    private var listTightStack: [Bool] = []
+    private var pendingListItemCheckbox: Checkbox?
 
-    init(imagePolicy: MarkdownRenderer.ImagePolicy = .allowRemoteNoReferrer) {
+    init(
+      imagePolicy: MarkdownRenderer.ImagePolicy = .allowRemoteNoReferrer,
+      sourceIndex: MarkdownRenderer.ServerSourceIndex
+    ) {
       self.imagePolicy = imagePolicy
+      self.sourceIndex = sourceIndex
     }
 
-    private static let headingAnchorRegex = try! NSRegularExpression(pattern: #"\s*\{#([^}]+)\}\s*$"#)
-
-    mutating func visitHeading(_ heading: Heading) {
-      let level = min(heading.level + 1, 6)
-      let children = Array(heading.children)
-
-      // Strip `{#custom-id}` only from the trailing Text node so inline formatting
-      // (`*em*`, `**strong**`, `` `code` ``) in the heading stays intact.
-      if let lastText = children.last as? Text {
-        let raw = lastText.string
-        if let match = Self.headingAnchorRegex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
-          let idRange = Range(match.range(at: 1), in: raw),
-          let fullRange = Range(match.range, in: raw)
-        {
-          let id = String(raw[idRange]).trimmingCharacters(in: .whitespaces)
-          if !id.isEmpty {
-            let trimmedTail = String(raw[raw.startIndex..<fullRange.lowerBound])
-            html += "<h\(level) id=\"\(escapeAttribute(id))\">"
-            for child in children.dropLast() {
-              visit(child)
-            }
-            if !trimmedTail.isEmpty {
-              html += escapeHTML(trimmedTail)
-            }
-            html += "</h\(level)>\n"
-            return
-          }
-        }
+    private mutating func emitCheckbox(_ checkbox: Checkbox, trailingSpace: Bool) {
+      switch checkbox {
+      case .checked:
+        html += "<input type=\"checkbox\" disabled checked>"
+      case .unchecked:
+        html += "<input type=\"checkbox\" disabled>"
       }
-      html += "<h\(level)>"
-      descendInto(heading)
-      html += "</h\(level)>\n"
-    }
-
-    mutating func visitParagraph(_ paragraph: Paragraph) {
-      let children = Array(paragraph.children)
-      if children.count == 1, let image = children[0] as? Image {
-        renderFigure(image)
-        return
+      if trailingSpace {
+        html += " "
       }
-      html += "<p>"
-      descendInto(paragraph)
-      html += "</p>\n"
     }
 
-    mutating func visitText(_ text: Text) {
-      var s = text.string
+    private mutating func emitTextString(_ raw: String) {
+      var s = raw
       if let prefix = skipPrefix, s.hasPrefix(prefix) {
         s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
         skipPrefix = nil
@@ -2534,15 +5042,101 @@ extension MarkdownRenderer {
       html += escapeHTML(s)
     }
 
+    private mutating func visitInlineChildren(_ children: [any Markup]) {
+      var idx = 0
+      while idx < children.count {
+        if let text = children[idx] as? Text,
+          idx + 1 < children.count,
+          let link = children[idx + 1] as? Link,
+          sourceIndex.isUnescapedTrailingAt(text, before: link)
+        {
+          let prefix = String(text.string.dropLast())
+          if !prefix.isEmpty || skipPrefix != nil {
+            emitTextString(prefix)
+          }
+          renderInlineVideo(link)
+          idx += 2
+          continue
+        }
+        visit(children[idx])
+        idx += 1
+      }
+    }
+
+    mutating func visitHeading(_ heading: Heading) {
+      let level = min(heading.level + 1, 6)
+      let parts = sourceIndex.extractHeadingParts(heading)
+      if let id = parts.id {
+        html += "<h\(level) id=\"\(escapeAttribute(id))\">"
+      } else {
+        html += "<h\(level)>"
+      }
+      visitInlineChildren(parts.children)
+      if let tail = parts.trailingText {
+        html += escapeHTML(tail)
+      }
+      html += "</h\(level)>\n"
+    }
+
+    mutating func visitParagraph(_ paragraph: Paragraph) {
+      let children = Array(paragraph.children)
+      let checkbox = pendingListItemCheckbox
+      pendingListItemCheckbox = nil
+
+      if children.count == 1, let image = children[0] as? Image {
+        if let cb = checkbox {
+          emitCheckbox(cb, trailingSpace: true)
+        }
+        renderFigure(image)
+        return
+      }
+      if children.count == 2,
+        let text = children[0] as? Text,
+        text.string == "@",
+        let link = children[1] as? Link,
+        sourceIndex.isUnescapedTrailingAt(text, before: link)
+      {
+        if let cb = checkbox {
+          emitCheckbox(cb, trailingSpace: true)
+        }
+        renderVideoFigure(link)
+        return
+      }
+
+      let isTightListParagraph = (paragraph.parent is ListItem) && (listTightStack.last == true)
+      if isTightListParagraph {
+        if let cb = checkbox {
+          emitCheckbox(cb, trailingSpace: !children.isEmpty)
+        }
+        visitInlineChildren(children)
+        if let parentItem = paragraph.parent as? ListItem,
+          paragraph.indexInParent + 1 < parentItem.childCount
+        {
+          html += "\n"
+        }
+      } else {
+        html += "<p>"
+        if let cb = checkbox {
+          emitCheckbox(cb, trailingSpace: !children.isEmpty)
+        }
+        visitInlineChildren(children)
+        html += "</p>\n"
+      }
+    }
+
+    mutating func visitText(_ text: Text) {
+      emitTextString(text.string)
+    }
+
     mutating func visitStrong(_ strong: Strong) {
       html += "<strong>"
-      descendInto(strong)
+      visitInlineChildren(Array(strong.children))
       html += "</strong>"
     }
 
     mutating func visitEmphasis(_ emphasis: Emphasis) {
       html += "<em>"
-      descendInto(emphasis)
+      visitInlineChildren(Array(emphasis.children))
       html += "</em>"
     }
 
@@ -2569,14 +5163,16 @@ extension MarkdownRenderer {
     }
 
     private mutating func renderFigure(_ image: Image) {
-      let source = image.source ?? ""
-      // Parse alt text as "Description | Attribution"
-      let altText = image.plainText
-      let parts = altText.split(separator: "|", maxSplits: 1).map {
-        $0.trimmingCharacters(in: .whitespaces)
+      let source = MarkdownRenderer.normalizeDestination(image.source ?? "")
+      let caption = MarkdownRenderer.splitMediaCaption(image.plainText)
+      let description = caption.description
+      let attribution = caption.attribution
+      let titleAttr: String
+      if let title = image.title, !title.isEmpty {
+        titleAttr = " title=\"\(escapeAttribute(title))\""
+      } else {
+        titleAttr = ""
       }
-      let description = parts.first ?? altText.trimmingCharacters(in: .whitespaces)
-      let attribution = parts.count == 2 ? parts[1] : nil
       let safe = isSafeURL(source, allowMailto: false)
       let remote = safe && MarkdownRenderer.isRemoteURL(source)
 
@@ -2585,7 +5181,7 @@ extension MarkdownRenderer {
         case .sameOriginOnly:
           let label = description.isEmpty ? "External image" : description
           let linkHTML =
-            "<a href=\"\(escapeAttribute(source))\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">\(escapeHTML(label))</a>"
+            "<a href=\"\(escapeAttribute(source))\"\(titleAttr) rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">\(escapeHTML(label))</a>"
           if description.isEmpty && attribution == nil {
             html += "<p>\(linkHTML)</p>\n"
           } else {
@@ -2594,7 +5190,8 @@ extension MarkdownRenderer {
               html += escapeHTML(description)
             }
             if let attr = attribution {
-              html += "<br><i>\(escapeHTML(attr))</i>"
+              if !description.isEmpty { html += "<br>" }
+              html += "<i>\(escapeHTML(attr))</i>"
             }
             html += "</figcaption></figure>\n"
           }
@@ -2606,14 +5203,11 @@ extension MarkdownRenderer {
 
       html += "<figure class=\"article-image\">"
       if safe {
-        html += "<img src=\"\(escapeAttribute(source))\" "
-        if !description.isEmpty {
-          html += "alt=\"\(escapeAttribute(description))\" "
-        }
+        html += "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(description))\"\(titleAttr)"
         if remote {
-          html += "referrerpolicy=\"no-referrer\" "
+          html += " referrerpolicy=\"no-referrer\""
         }
-        html += "/>"
+        html += " />"
       }
 
       // Build figcaption
@@ -2623,7 +5217,8 @@ extension MarkdownRenderer {
           html += escapeHTML(description)
         }
         if let attr = attribution {
-          html += "<br><i>\(escapeHTML(attr))</i>"
+          if !description.isEmpty { html += "<br>" }
+          html += "<i>\(escapeHTML(attr))</i>"
         }
         html += "</figcaption>"
       }
@@ -2631,9 +5226,15 @@ extension MarkdownRenderer {
     }
 
     mutating func visitImage(_ image: Image) {
-      let source = image.source ?? ""
+      let source = MarkdownRenderer.normalizeDestination(image.source ?? "")
       guard isSafeURL(source, allowMailto: false) else { return }
       let altText = image.plainText
+      let titleAttr: String
+      if let title = image.title, !title.isEmpty {
+        titleAttr = " title=\"\(escapeAttribute(title))\""
+      } else {
+        titleAttr = ""
+      }
       let remote = MarkdownRenderer.isRemoteURL(source)
       if remote {
         switch imagePolicy {
@@ -2644,16 +5245,105 @@ extension MarkdownRenderer {
             html += "<span class=\"markdown-external-image\">\(escapeHTML(label))</span>"
           } else {
             html +=
-              "<a href=\"\(escapeAttribute(source))\" rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">\(escapeHTML(label))</a>"
+              "<a href=\"\(escapeAttribute(source))\"\(titleAttr) rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-image\">\(escapeHTML(label))</a>"
           }
           return
         case .allowRemoteNoReferrer:
           html +=
-            "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(altText))\" referrerpolicy=\"no-referrer\" />"
+            "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(altText))\"\(titleAttr) referrerpolicy=\"no-referrer\" />"
           return
         }
       }
-      html += "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(altText))\" />"
+      html += "<img src=\"\(escapeAttribute(source))\" alt=\"\(escapeAttribute(altText))\"\(titleAttr) />"
+    }
+
+    private mutating func renderVideoFigure(_ link: Link) {
+      let source = MarkdownRenderer.normalizeDestination(link.destination ?? "")
+      let caption = MarkdownRenderer.splitMediaCaption(link.plainText)
+      let description = caption.description
+      let attribution = caption.attribution
+      let titleAttr: String
+      if let title = link.title, !title.isEmpty {
+        titleAttr = " title=\"\(escapeAttribute(title))\""
+      } else {
+        titleAttr = ""
+      }
+      let safe = isSafeURL(source, allowMailto: false)
+      let remote = safe && MarkdownRenderer.isRemoteURL(source)
+
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let label = description.isEmpty ? "External video" : description
+          let linkHTML =
+            "<a href=\"\(escapeAttribute(source))\"\(titleAttr) rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-video\">\(escapeHTML(label))</a>"
+          if description.isEmpty && attribution == nil {
+            html += "<p>\(linkHTML)</p>\n"
+          } else {
+            html += "<figure class=\"article-video\">\(linkHTML)<figcaption>"
+            if !description.isEmpty {
+              html += escapeHTML(description)
+            }
+            if let attr = attribution {
+              if !description.isEmpty { html += "<br>" }
+              html += "<i>\(escapeHTML(attr))</i>"
+            }
+            html += "</figcaption></figure>\n"
+          }
+          return
+        case .allowRemoteNoReferrer:
+          break
+        }
+      }
+
+      html += "<figure class=\"article-video\">"
+      if safe {
+        html += "<video controls src=\"\(escapeAttribute(source))\"\(titleAttr)></video>"
+      }
+
+      if !description.isEmpty || attribution != nil {
+        html += "<figcaption>"
+        if !description.isEmpty {
+          html += escapeHTML(description)
+        }
+        if let attr = attribution {
+          if !description.isEmpty { html += "<br>" }
+          html += "<i>\(escapeHTML(attr))</i>"
+        }
+        html += "</figcaption>"
+      }
+      html += "</figure>\n"
+    }
+
+    private mutating func renderInlineVideo(_ link: Link) {
+      let source = MarkdownRenderer.normalizeDestination(link.destination ?? "")
+      guard isSafeURL(source, allowMailto: false) else { return }
+      let captionText = link.plainText
+      let titleAttr: String
+      if let title = link.title, !title.isEmpty {
+        titleAttr = " title=\"\(escapeAttribute(title))\""
+      } else {
+        titleAttr = ""
+      }
+      let remote = MarkdownRenderer.isRemoteURL(source)
+      if remote {
+        switch imagePolicy {
+        case .sameOriginOnly:
+          let trimmedCaption = captionText.trimmingCharacters(in: .whitespacesAndNewlines)
+          let label = trimmedCaption.isEmpty ? "External video" : trimmedCaption
+          if linkDepth > 0 {
+            html += "<span class=\"markdown-external-video\">\(escapeHTML(label))</span>"
+          } else {
+            html +=
+              "<a href=\"\(escapeAttribute(source))\"\(titleAttr) rel=\"noopener noreferrer\" referrerpolicy=\"no-referrer\" class=\"markdown-external-video\">\(escapeHTML(label))</a>"
+          }
+          return
+        case .allowRemoteNoReferrer:
+          break
+        }
+      }
+      let ariaAttr = captionText.isEmpty ? "" : " aria-label=\"\(escapeAttribute(captionText))\""
+      html += "<video controls src=\"\(escapeAttribute(source))\"\(titleAttr)\(ariaAttr)></video>"
     }
 
     mutating func visitCodeBlock(_ codeBlock: CodeBlock) {
@@ -2668,13 +5358,13 @@ extension MarkdownRenderer {
       if language == "mermaid" {
         html += "<pre class=\"mermaid\">"
         html += escapeHTML(code)
-        html += "</pre>"
+        html += "</pre>\n"
       } else if let codeBlock = self.codeBlock {
         html += codeBlock(language, escapeHTML(code))
       } else {
         html += "<pre><code class=\"language-\(escapeAttribute(language))\">"
         html += escapeHTML(code)
-        html += "</code></pre>"
+        html += "</code></pre>\n"
       }
     }
 
@@ -2685,12 +5375,15 @@ extension MarkdownRenderer {
     }
 
     mutating func visitUnorderedList(_ unorderedList: UnorderedList) {
+      listTightStack.append(sourceIndex.isTightList(unorderedList))
       html += "<ul>\n"
       descendInto(unorderedList)
       html += "</ul>\n"
+      listTightStack.removeLast()
     }
 
     mutating func visitOrderedList(_ orderedList: OrderedList) {
+      listTightStack.append(sourceIndex.isTightList(orderedList))
       if orderedList.startIndex != 1 {
         html += "<ol start=\"\(orderedList.startIndex)\">\n"
       } else {
@@ -2698,11 +5391,21 @@ extension MarkdownRenderer {
       }
       descendInto(orderedList)
       html += "</ol>\n"
+      listTightStack.removeLast()
     }
 
     mutating func visitListItem(_ listItem: ListItem) {
       html += "<li>"
+      let savedCheckbox = pendingListItemCheckbox
+      if let checkbox = listItem.checkbox {
+        if listItem.child(at: 0) is Paragraph {
+          pendingListItemCheckbox = checkbox
+        } else {
+          emitCheckbox(checkbox, trailingSpace: listItem.childCount > 0)
+        }
+      }
       descendInto(listItem)
+      pendingListItemCheckbox = savedCheckbox
       html += "</li>\n"
     }
 
@@ -2754,12 +5457,12 @@ extension MarkdownRenderer {
     }
 
     mutating func visitThematicBreak(_ thematicBreak: ThematicBreak) {
-      html += "<hr>"
+      html += "<hr>\n"
     }
 
     mutating func visitStrikethrough(_ strikethrough: Strikethrough) {
       html += "<del>"
-      descendInto(strikethrough)
+      visitInlineChildren(Array(strikethrough.children))
       html += "</del>"
     }
 
@@ -2776,6 +5479,7 @@ extension MarkdownRenderer {
     }
 
     mutating func visitTableBody(_ tableBody: Table.Body) {
+      guard tableBody.childCount > 0 else { return }
       html += "<tbody>"
       descendInto(tableBody)
       html += "</tbody>"
@@ -2788,6 +5492,8 @@ extension MarkdownRenderer {
     }
 
     mutating func visitTableCell(_ tableCell: Table.Cell) {
+      // Suppress parser-generated zero-span continuation cells (`^` / `||`, `F38`).
+      guard tableCell.colspan > 0 && tableCell.rowspan > 0 else { return }
       let tagName = tableCell.parent is Table.Head ? "th" : "td"
       var style = ""
 
@@ -2809,8 +5515,16 @@ extension MarkdownRenderer {
         }
       }
 
-      html += "<\(tagName)\(style)>"
-      descendInto(tableCell)
+      var spanAttrs = ""
+      if tableCell.colspan > 1 {
+        spanAttrs += " colspan=\"\(tableCell.colspan)\""
+      }
+      if tableCell.rowspan > 1 {
+        spanAttrs += " rowspan=\"\(tableCell.rowspan)\""
+      }
+
+      html += "<\(tagName)\(style)\(spanAttrs)>"
+      visitInlineChildren(Array(tableCell.children))
       html += "</\(tagName)>"
     }
 

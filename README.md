@@ -7,7 +7,7 @@ A Swift package for rendering Markdown to HTML with extended syntax support for 
 MarkdownUtilities provides a robust `MarkdownRenderer` built on top of `swift-markdown`. It adds custom processing for media attributions to support rich storytelling with proper credits.
 
 ### Features
-- **Standard Markdown**: Full CommonMark support via swift-markdown.
+- **Standard Markdown**: CommonMark 0.31.2 + GFM tables (including `||` / `^` spans) and task lists on both server (`swift-markdown`) and Embedded Swift / WebAssembly client.
 - **Image captions with attribution**: `![Description | Attribution](/path/to/image.jpg)`
 - **Video embeds with attribution**: `@[Description | Attribution](/path/to/video.mp4)`
 
@@ -17,13 +17,13 @@ MarkdownUtilities provides a robust `MarkdownRenderer` built on top of `swift-ma
 ```markdown
 ![Description | Attribution](/path/to/image.jpg)
 ```
-Renders as a `<figure>` containing description and italicized attribution.
+Standalone images render as `<figure class="article-image"><img src="..." alt="..." /><figcaption>Description<br><i>Attribution</i></figcaption></figure>`. Inline images render as `<img>`. Under `ImagePolicy.sameOriginOnly`, remote `http://` / `https://` image URLs render as external links (`class="markdown-external-image"`) instead of loading `<img>`.
 
 **Videos**
 ```markdown
 @[Description | Attribution](/path/to/video.mp4)
 ```
-Renders as a `<figure>` with a `<video>` element and a caption.
+Standalone videos render as `<figure class="article-video"><video controls src="..."></video><figcaption>Description<br><i>Attribution</i></figcaption></figure>`. Inline videos render as `<video controls src="..."></video>`. Destinations are normalized and validated with the same safety and `ImagePolicy` rules as images (under `.sameOriginOnly`, remote video URLs render as external links with `class="markdown-external-video"` instead of `<video>`). Escape the leading `@` (`\@[...]`) to render a literal `@` followed by a standard link.
 
 ## Installation
 

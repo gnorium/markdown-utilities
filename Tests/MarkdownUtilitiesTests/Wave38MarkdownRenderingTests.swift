@@ -125,7 +125,7 @@ final class Wave38MarkdownRenderingTests: XCTestCase {
     // Triple delimiters opening and closing together and staggered.
     XCTAssertEqual(
       MarkdownRenderer.renderClient("***bold italic***"),
-      "<p><strong><em>bold italic</em></strong></p>")
+      "<p><em><strong>bold italic</strong></em></p>")
     XCTAssertEqual(
       MarkdownRenderer.renderClient("***bold** italic*"),
       "<p><em><strong>bold</strong> italic</em></p>")
