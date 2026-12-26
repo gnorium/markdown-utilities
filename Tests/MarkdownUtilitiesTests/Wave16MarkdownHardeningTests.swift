@@ -154,14 +154,14 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
     let withAttribution = MarkdownRenderer.render("![Desc | Credit](https://example.com/a.png)")
     XCTAssertEqual(
       withAttribution,
-      "<figure class=\"article-image\"><img src=\"https://example.com/a.png\" alt=\"Desc\" /><figcaption>Desc<br><i>Credit</i></figcaption></figure>")
+      "<figure class=\"article-image\"><img src=\"https://example.com/a.png\" alt=\"Desc\" referrerpolicy=\"no-referrer\" /><figcaption>Desc<br><i>Credit</i></figcaption></figure>")
     XCTAssertFalse(withAttribution.contains("<p>"), withAttribution)
     XCTAssertFalse(withAttribution.contains("</p>"), withAttribution)
 
     let descriptionOnly = MarkdownRenderer.render("![Desc](https://example.com/a.png)")
     XCTAssertEqual(
       descriptionOnly,
-      "<figure class=\"article-image\"><img src=\"https://example.com/a.png\" alt=\"Desc\" /><figcaption>Desc</figcaption></figure>")
+      "<figure class=\"article-image\"><img src=\"https://example.com/a.png\" alt=\"Desc\" referrerpolicy=\"no-referrer\" /><figcaption>Desc</figcaption></figure>")
     XCTAssertFalse(descriptionOnly.contains("<p>"), descriptionOnly)
 
     let unsafeStandalone = MarkdownRenderer.render("![Desc](javascript:alert(1))")
@@ -173,29 +173,38 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
   func testInlineImageEmitsImgWithoutFigureAcrossInlineContexts() {
     // Mixed paragraph
     let mixed = MarkdownRenderer.render("Before ![alt](https://example.com/a.png) after")
-    XCTAssertEqual(mixed, "<p>Before <img src=\"https://example.com/a.png\" alt=\"alt\" /> after</p>")
+    XCTAssertEqual(
+      mixed,
+      "<p>Before <img src=\"https://example.com/a.png\" alt=\"alt\" referrerpolicy=\"no-referrer\" /> after</p>")
     XCTAssertFalse(mixed.contains("<figure"), mixed)
 
     // Heading
     let heading = MarkdownRenderer.render("# Heading ![icon](https://example.com/i.png)")
-    XCTAssertEqual(heading, "<h2>Heading <img src=\"https://example.com/i.png\" alt=\"icon\" /></h2>")
+    XCTAssertEqual(
+      heading,
+      "<h2>Heading <img src=\"https://example.com/i.png\" alt=\"icon\" referrerpolicy=\"no-referrer\" /></h2>")
     XCTAssertFalse(heading.contains("<figure"), heading)
 
     // Linked image
     let linked = MarkdownRenderer.render("[![badge](https://example.com/b.png)](https://example.com)")
     XCTAssertEqual(
       linked,
-      "<p><a href=\"https://example.com\"><img src=\"https://example.com/b.png\" alt=\"badge\" /></a></p>")
+      "<p><a href=\"https://example.com\"><img src=\"https://example.com/b.png\" alt=\"badge\" referrerpolicy=\"no-referrer\" /></a></p>")
     XCTAssertFalse(linked.contains("<figure"), linked)
 
     // Emphasis
     let emphasized = MarkdownRenderer.render("*![star](https://example.com/s.png)*")
-    XCTAssertEqual(emphasized, "<p><em><img src=\"https://example.com/s.png\" alt=\"star\" /></em></p>")
+    XCTAssertEqual(
+      emphasized,
+      "<p><em><img src=\"https://example.com/s.png\" alt=\"star\" referrerpolicy=\"no-referrer\" /></em></p>")
     XCTAssertFalse(emphasized.contains("<figure"), emphasized)
 
     // List item with text
     let listItem = MarkdownRenderer.render("- Item ![dot](https://example.com/d.png)")
-    XCTAssertTrue(listItem.contains("<li><p>Item <img src=\"https://example.com/d.png\" alt=\"dot\" /></p>"), listItem)
+    XCTAssertTrue(
+      listItem.contains(
+        "<li><p>Item <img src=\"https://example.com/d.png\" alt=\"dot\" referrerpolicy=\"no-referrer\" /></p>"),
+      listItem)
     XCTAssertFalse(listItem.contains("<figure"), listItem)
 
     // Unsafe inline image URLs (javascript:, mailto:, protocol-relative) emit neither <img> nor <figure>
