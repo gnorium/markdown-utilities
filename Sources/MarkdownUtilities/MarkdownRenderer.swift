@@ -1359,7 +1359,7 @@ public struct MarkdownRenderer {
       /// preceding a bracketed `[label](dest)` / `[label][ref]` `Link` (`F41`).
       func isUnescapedTrailingAt(_ text: Text, before link: Link) -> Bool {
         guard !link.isAutolink else { return false }
-        guard text.string.hasSuffix("@") else { return false }
+        guard text.string.utf8.last == 0x40 /* '@' */ else { return false }
         guard let textRange = text.range, let linkRange = link.range else {
           return true
         }
@@ -1421,7 +1421,7 @@ public struct MarkdownRenderer {
             let link = children[idx + 1] as? Link,
             sourceIndex.isUnescapedTrailingAt(text, before: link)
           {
-            let prefix = String(text.string.dropLast())
+            let prefix = String(decoding: text.string.utf8.dropLast(), as: UTF8.self)
             if !prefix.isEmpty {
               acc.appendCollapsed(prefix)
             }
@@ -5050,7 +5050,7 @@ extension MarkdownRenderer {
           let link = children[idx + 1] as? Link,
           sourceIndex.isUnescapedTrailingAt(text, before: link)
         {
-          let prefix = String(text.string.dropLast())
+          let prefix = String(decoding: text.string.utf8.dropLast(), as: UTF8.self)
           if !prefix.isEmpty || skipPrefix != nil {
             emitTextString(prefix)
           }

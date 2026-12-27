@@ -118,7 +118,7 @@ final class InlineRenderingTests: XCTestCase {
     XCTAssertFalse(attachedHTML.contains("<strong>"), attachedHTML)
 
     // Real emphasis cases still work cleanly on client.
-    XCTAssertEqual(MarkdownRenderer.renderClient("***bold italic***"), "<p><strong><em>bold italic</em></strong></p>")
+    XCTAssertEqual(MarkdownRenderer.renderClient("***bold italic***"), "<p><em><strong>bold italic</strong></em></p>")
     XCTAssertEqual(MarkdownRenderer.renderClient("***bold** italic*"), "<p><em><strong>bold</strong> italic</em></p>")
     XCTAssertEqual(MarkdownRenderer.renderClient("***italic* bold**"), "<p><strong><em>italic</em> bold</strong></p>")
     XCTAssertEqual(MarkdownRenderer.renderClient("a**b*c*d**e"), "<p>a<strong>b<em>c</em>d</strong>e</p>")

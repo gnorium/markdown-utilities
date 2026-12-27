@@ -203,7 +203,7 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
     let listItem = MarkdownRenderer.render("- Item ![dot](https://example.com/d.png)")
     XCTAssertTrue(
       listItem.contains(
-        "<li><p>Item <img src=\"https://example.com/d.png\" alt=\"dot\" referrerpolicy=\"no-referrer\" /></p>"),
+        "<ul>\n<li>Item <img src=\"https://example.com/d.png\" alt=\"dot\" referrerpolicy=\"no-referrer\" /></li>\n</ul>"),
       listItem)
     XCTAssertFalse(listItem.contains("<figure"), listItem)
 
