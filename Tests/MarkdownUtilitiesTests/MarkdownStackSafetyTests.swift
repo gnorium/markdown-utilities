@@ -172,4 +172,111 @@ final class MarkdownStackSafetyTests: XCTestCase {
     let refPreview = MarkdownRenderer.plainText(refDoc, maxCharacters: 500)
     XCTAssertTrue(refPreview.hasPrefix("See Hamlet Q1 Paragraph 0"), refPreview)
   }
+
+  // MARK: - 4. HTML block, container-scoped fence, and Unicode/dual-flanking inline guards
+
+  func testHTMLBlocksPreventFencesInsideHTMLFromBypassingBlockAndInlineNestingGuards() {
+    let deepBlockQuotes = String(repeating: "> ", count: MarkdownRenderer.maxServerNestingDepth + 8) + "boom"
+    let deepInlineStars = String(repeating: "*", count: 5_000) + "payload" + String(repeating: "*", count: 5_000)
+
+    // CommonMark §4.6 types 1–7 containing unclosed fences must not flip `inFence = true`.
+    let htmlWrappers: [(name: String, prefix: String)] = [
+      ("type 1 <pre>", "<pre>\n```\n</pre>\n"),
+      ("type 2 comment", "<!--\n```\n-->\n"),
+      ("type 3 processing instruction", "<?\n```\n?>\n"),
+      ("type 4 declaration", "<!DOCTYPE\n```\n>\n"),
+      ("type 5 CDATA", "<![CDATA[\n```\n]]>\n"),
+      ("type 6 block tag", "<div>\n```\n\n"),
+      ("type 7 standalone open tag", "<span>\n```\n\n"),
+      ("quoted comment", "> <!--\n> ```\n> -->\n"),
+    ]
+    for wrapper in htmlWrappers {
+      let blockPayload = wrapper.prefix + deepBlockQuotes
+      XCTAssertTrue(
+        MarkdownRenderer.exceedsNestingLimit(blockPayload),
+        "Block nesting guard bypassed via \(wrapper.name)")
+      XCTAssertTrue(
+        MarkdownRenderer.exceedsServerNestingSafety(blockPayload),
+        "Server nesting safety bypassed via \(wrapper.name)")
+
+      let inlinePayload = wrapper.prefix + deepInlineStars
+      XCTAssertTrue(
+        MarkdownRenderer.exceedsServerNestingSafety(inlinePayload),
+        "Inline nesting guard bypassed via \(wrapper.name)")
+      let rendered = MarkdownRenderer.render(inlinePayload)
+      XCTAssertFalse(rendered.contains("<strong><strong><strong>"), "Unexpected recursive emphasis for \(wrapper.name)")
+    }
+
+    // Valid markdown: a same-line closed comment followed by a real fenced code block stays allowed.
+    let validCommentThenFence = "<!-- ok -->\n```\n" + String(repeating: "> ", count: 1_000) + "code\n```"
+    XCTAssertFalse(MarkdownRenderer.exceedsNestingLimit(validCommentThenFence))
+    XCTAssertFalse(MarkdownRenderer.exceedsServerNestingSafety(validCommentThenFence))
+    XCTAssertTrue(MarkdownRenderer.render(validCommentThenFence).contains("<pre><code>"))
+
+    // Valid markdown: type-7 tag cannot interrupt a paragraph, so the following fence opens normally.
+    let paragraphThenSpanThenFence =
+      "Hello paragraph\n<span>\n```\n" + String(repeating: "> ", count: 1_000) + "code\n```"
+    XCTAssertFalse(MarkdownRenderer.exceedsNestingLimit(paragraphThenSpanThenFence))
+    XCTAssertFalse(MarkdownRenderer.exceedsServerNestingSafety(paragraphThenSpanThenFence))
+  }
+
+  func testUnclosedFenceInsideContainerClosesAtContainerEndForInlineNestingGuard() {
+    let deepStars = String(repeating: "*a ", count: 5_000) + String(repeating: " a*", count: 5_000)
+
+    // Unclosed fence inside blockquote closed by blank line or unquoted continuation.
+    let quoteFenceBlank = "> ```\n\n" + deepStars
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(quoteFenceBlank))
+    let renderedQuoteBlank = MarkdownRenderer.render(quoteFenceBlank)
+    XCTAssertFalse(renderedQuoteBlank.contains("<em><em><em>"), renderedQuoteBlank)
+
+    let quoteFenceImmediate = "> ```\n" + deepStars
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(quoteFenceImmediate))
+
+    // Unclosed fence inside list item closed when dedenting back to column 0.
+    let listFenceDedented = "- item\n  ```\n\n" + deepStars
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(listFenceDedented))
+
+    // Valid markdown: properly enclosed fenced code block inside a block quote still renders as code.
+    let validQuotedFence = "> ```\n> " + deepStars + "\n> ```"
+    XCTAssertFalse(MarkdownRenderer.exceedsServerNestingSafety(validQuotedFence))
+    let renderedValid = MarkdownRenderer.render(validQuotedFence)
+    XCTAssertTrue(renderedValid.contains("<blockquote>"), renderedValid)
+    XCTAssertTrue(renderedValid.contains("<pre><code>"), renderedValid)
+  }
+
+  func testUnicodeWhitespacePunctuationAndDualFlankingCannotBypassInlineNestingGuard() {
+    // Non-breaking space (U+00A0) around `*` and `_` delimiters.
+    let nbspStars =
+      String(repeating: "\u{00A0}*a", count: 5_000) + String(repeating: "a*\u{00A0}", count: 5_000)
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(nbspStars))
+    let renderedNbspStars = MarkdownRenderer.render(nbspStars)
+    XCTAssertFalse(renderedNbspStars.contains("<em><em><em>"), renderedNbspStars)
+
+    let nbspUnders =
+      String(repeating: "\u{00A0}_a", count: 5_000) + String(repeating: "a_\u{00A0}", count: 5_000)
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(nbspUnders))
+
+    // Unicode punctuation (Arabic comma U+060C) around `_` delimiters.
+    let arabicCommaUnders =
+      String(repeating: "،_a", count: 5_000) + String(repeating: "a_،", count: 5_000)
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(arabicCommaUnders))
+
+    // Dual-flanking intraword rule-of-3 and GFM tilde runs cannot shrink active depth.
+    let dualFlankingStars =
+      String(repeating: "a**b*c", count: 500) + String(repeating: "c*b**a", count: 500)
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(dualFlankingStars))
+
+    let dualFlankingTildes =
+      String(repeating: "a~b~~c", count: 500) + String(repeating: "c~~b~a", count: 500)
+    XCTAssertTrue(MarkdownRenderer.exceedsServerNestingSafety(dualFlankingTildes))
+
+    // Normal valid markdown stays well under the nesting limit and renders emphasis normally.
+    let manySequentialEmphasis = (0..<200).map { "*word\($0)*" }.joined(separator: " ")
+    XCTAssertFalse(MarkdownRenderer.exceedsServerNestingSafety(manySequentialEmphasis))
+    XCTAssertTrue(MarkdownRenderer.render(manySequentialEmphasis).contains("<em>word0</em>"))
+
+    let manySnakeCase = (0..<200).map { "alpha_beta_\($0)" }.joined(separator: " ")
+    XCTAssertFalse(MarkdownRenderer.exceedsServerNestingSafety(manySnakeCase))
+    XCTAssertEqual(MarkdownRenderer.render("نص،_مهم_"), "<p>نص،<em>مهم</em></p>")
+  }
 }

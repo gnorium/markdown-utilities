@@ -65,9 +65,351 @@ public struct MarkdownRenderer {
     #endif
   }
 
+  /// CommonMark 0.31.2 §4.6 HTML block kinds (types 1–7). Plain enum (no raw
+  /// value) so shared pre-scans stay Embedded Swift / WASM safe.
+  private enum HTMLBlockKind {
+    case type1
+    case type2
+    case type3
+    case type4
+    case type5
+    case type6
+    case type7
+  }
+
+  /// CommonMark 0.31.2 §4.6 type-6 HTML block tag names delimited by `|`.
+  /// Scanned via `StaticString.withUTF8Buffer` (zero heap allocations, WASI-safe).
+  private static let htmlBlockType6Tags: StaticString =
+    "|address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul|"
+
+  @inline(__always)
+  private static func lowerASCIIByte(_ b: UInt8) -> UInt8 {
+    (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+  }
+
+  private static func matchesASCIIWord(
+    in bytes: [UInt8],
+    start: Int,
+    end: Int,
+    expected: StaticString
+  ) -> Bool {
+    let len = end - start
+    return expected.withUTF8Buffer { buf in
+      guard buf.count == len else { return false }
+      var k = 0
+      while k < len {
+        if lowerASCIIByte(bytes[start + k]) != buf[k] { return false }
+        k += 1
+      }
+      return true
+    }
+  }
+
+  private static func isHTMLBlockType1Tag(in bytes: [UInt8], start: Int, end: Int) -> Bool {
+    let len = end - start
+    switch len {
+    case 3: return matchesASCIIWord(in: bytes, start: start, end: end, expected: "pre")
+    case 5: return matchesASCIIWord(in: bytes, start: start, end: end, expected: "style")
+    case 6: return matchesASCIIWord(in: bytes, start: start, end: end, expected: "script")
+    case 8: return matchesASCIIWord(in: bytes, start: start, end: end, expected: "textarea")
+    default: return false
+    }
+  }
+
+  private static func isHTMLBlockType6Tag(in bytes: [UInt8], start: Int, end: Int) -> Bool {
+    let len = end - start
+    guard len >= 1 && len <= 10 else { return false }
+    return htmlBlockType6Tags.withUTF8Buffer { buf in
+      let total = buf.count
+      var p = 0
+      while p < total {
+        if buf[p] == 0x7C {  // '|'
+          let candStart = p + 1
+          if candStart + len < total && buf[candStart + len] == 0x7C {
+            var matched = true
+            var k = 0
+            while k < len {
+              if lowerASCIIByte(bytes[start + k]) != buf[candStart + k] {
+                matched = false
+                break
+              }
+              k += 1
+            }
+            if matched { return true }
+          }
+        }
+        p += 1
+      }
+      return false
+    }
+  }
+
+  /// Detects a CommonMark 0.31.2 §4.6 HTML block start (types 1–7) at `pos`
+  /// (after 0–3 columns of indentation). Pure UTF-8 byte arithmetic (WASI-safe).
+  private static func detectHTMLBlockStart(
+    in bytes: [UInt8],
+    from pos: Int,
+    to lineEnd: Int,
+    inParagraph: Bool
+  ) -> HTMLBlockKind? {
+    guard pos < lineEnd && bytes[pos] == 0x3C else { return nil }  // '<'
+    guard pos + 1 < lineEnd else { return nil }
+    let b1 = bytes[pos + 1]
+
+    if b1 == 0x21 {  // '!'
+      if pos + 3 < lineEnd && bytes[pos + 2] == 0x2D && bytes[pos + 3] == 0x2D {
+        return .type2  // <!--
+      }
+      if pos + 8 < lineEnd
+        && bytes[pos + 2] == 0x5B && bytes[pos + 3] == 0x43 && bytes[pos + 4] == 0x44
+        && bytes[pos + 5] == 0x41 && bytes[pos + 6] == 0x54 && bytes[pos + 7] == 0x41
+        && bytes[pos + 8] == 0x5B
+      {
+        return .type5  // <![CDATA[
+      }
+      if pos + 2 < lineEnd {
+        let b2 = bytes[pos + 2]
+        if (b2 >= 0x41 && b2 <= 0x5A) || (b2 >= 0x61 && b2 <= 0x7A) {
+          return .type4  // <![A-Za-z]
+        }
+      }
+      return nil
+    }
+
+    if b1 == 0x3F {  // '?'
+      return .type3  // <?
+    }
+
+    let isClosing = (b1 == 0x2F)  // '/'
+    let nameStart = isClosing ? (pos + 2) : (pos + 1)
+    guard nameStart < lineEnd else { return nil }
+    let first = bytes[nameStart]
+    guard (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) else {
+      return nil
+    }
+    var nameEnd = nameStart + 1
+    while nameEnd < lineEnd {
+      let c = bytes[nameEnd]
+      let isIdent = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+        || (c >= 0x30 && c <= 0x39) || c == 0x2D
+      if !isIdent { break }
+      nameEnd += 1
+    }
+
+    // Type 1: opening <pre, <script, <style, or <textarea followed by space, tab, `>`, or EOL.
+    if !isClosing && isHTMLBlockType1Tag(in: bytes, start: nameStart, end: nameEnd) {
+      if nameEnd == lineEnd || bytes[nameEnd] == 0x20 || bytes[nameEnd] == 0x09 || bytes[nameEnd] == 0x3E {
+        return .type1
+      }
+    }
+
+    // Type 6: opening or closing block tag followed by space, tab, EOL, `>`, or `/>`.
+    if isHTMLBlockType6Tag(in: bytes, start: nameStart, end: nameEnd) {
+      if nameEnd == lineEnd || bytes[nameEnd] == 0x20 || bytes[nameEnd] == 0x09 || bytes[nameEnd] == 0x3E
+        || (bytes[nameEnd] == 0x2F && nameEnd + 1 < lineEnd && bytes[nameEnd + 1] == 0x3E)
+      {
+        return .type6
+      }
+    }
+
+    // Type 7: complete open tag (excluding type-1 tag names) or closing tag alone on the line;
+    // cannot interrupt a paragraph.
+    if inParagraph { return nil }
+    if isClosing {
+      var p = nameEnd
+      while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+      guard p < lineEnd && bytes[p] == 0x3E else { return nil }
+      p += 1
+      while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+      return p == lineEnd ? .type7 : nil
+    }
+    if isHTMLBlockType1Tag(in: bytes, start: nameStart, end: nameEnd) {
+      return nil
+    }
+    var p = nameEnd
+    while p < lineEnd {
+      let wsStart = p
+      while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+      guard p < lineEnd else { return nil }
+      if bytes[p] == 0x3E {
+        p += 1
+        while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+        return p == lineEnd ? .type7 : nil
+      }
+      if bytes[p] == 0x2F && p + 1 < lineEnd && bytes[p + 1] == 0x3E {
+        p += 2
+        while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+        return p == lineEnd ? .type7 : nil
+      }
+      guard p > wsStart else { return nil }
+      let attrFirst = bytes[p]
+      let validAttrStart = (attrFirst >= 0x41 && attrFirst <= 0x5A)
+        || (attrFirst >= 0x61 && attrFirst <= 0x7A) || attrFirst == 0x5F || attrFirst == 0x3A
+      guard validAttrStart else { return nil }
+      p += 1
+      while p < lineEnd {
+        let c = bytes[p]
+        let validAttrChar = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+          || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2E || c == 0x3A || c == 0x2D
+        if !validAttrChar { break }
+        p += 1
+      }
+      let afterAttrName = p
+      while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+      if p < lineEnd && bytes[p] == 0x3D {  // '='
+        p += 1
+        while p < lineEnd && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+        guard p < lineEnd else { return nil }
+        if bytes[p] == 0x27 {  // '\''
+          p += 1
+          while p < lineEnd && bytes[p] != 0x27 { p += 1 }
+          guard p < lineEnd else { return nil }
+          p += 1
+        } else if bytes[p] == 0x22 {  // '"'
+          p += 1
+          while p < lineEnd && bytes[p] != 0x22 { p += 1 }
+          guard p < lineEnd else { return nil }
+          p += 1
+        } else {
+          let valStart = p
+          while p < lineEnd {
+            let c = bytes[p]
+            if c == 0x20 || c == 0x09 || c == 0x22 || c == 0x27 || c == 0x3D
+              || c == 0x3C || c == 0x3E || c == 0x60
+            {
+              break
+            }
+            p += 1
+          }
+          guard p > valStart else { return nil }
+        }
+      } else {
+        p = afterAttrName
+      }
+    }
+    return nil
+  }
+
+  /// Checks CommonMark 0.31.2 §4.6 closing conditions on a line for HTML block
+  /// types 1–5 (types 6–7 close only on blank lines). Pure UTF-8 byte arithmetic.
+  private static func htmlBlockClosesOnLine(
+    _ kind: HTMLBlockKind,
+    in bytes: [UInt8],
+    from pos: Int,
+    to lineEnd: Int
+  ) -> Bool {
+    switch kind {
+    case .type1:
+      var k = pos
+      while k + 5 < lineEnd {
+        if bytes[k] == 0x3C && bytes[k + 1] == 0x2F {  // "</"
+          var closeEnd = k + 2
+          while closeEnd < lineEnd && bytes[closeEnd] != 0x3E && (closeEnd - (k + 2)) <= 8 {
+            closeEnd += 1
+          }
+          if closeEnd < lineEnd && bytes[closeEnd] == 0x3E
+            && isHTMLBlockType1Tag(in: bytes, start: k + 2, end: closeEnd)
+          {
+            return true
+          }
+        }
+        k += 1
+      }
+      return false
+    case .type2:
+      var k = pos
+      while k + 2 < lineEnd {
+        if bytes[k] == 0x2D && bytes[k + 1] == 0x2D && bytes[k + 2] == 0x3E { return true }
+        k += 1
+      }
+      return false
+    case .type3:
+      var k = pos
+      while k + 1 < lineEnd {
+        if bytes[k] == 0x3F && bytes[k + 1] == 0x3E { return true }
+        k += 1
+      }
+      return false
+    case .type4:
+      var k = pos
+      while k < lineEnd {
+        if bytes[k] == 0x3E { return true }
+        k += 1
+      }
+      return false
+    case .type5:
+      var k = pos
+      while k + 2 < lineEnd {
+        if bytes[k] == 0x5D && bytes[k + 1] == 0x5D && bytes[k + 2] == 0x3E { return true }
+        k += 1
+      }
+      return false
+    case .type6, .type7:
+      return false
+    }
+  }
+
+  private static func isATXHeadingLine(in bytes: [UInt8], from pos: Int, to lineEnd: Int) -> Int? {
+    guard pos < lineEnd && bytes[pos] == 0x23 else { return nil }  // '#'
+    var run = 0
+    while pos + run < lineEnd && bytes[pos + run] == 0x23 && run < 7 { run += 1 }
+    guard run >= 1 && run <= 6 else { return nil }
+    let after = pos + run
+    guard after == lineEnd || bytes[after] == 0x20 || bytes[after] == 0x09 else { return nil }
+    var content = after
+    while content < lineEnd && (bytes[content] == 0x20 || bytes[content] == 0x09) { content += 1 }
+    return content
+  }
+
+  private static func isSetextUnderline(in bytes: [UInt8], from pos: Int, to lineEnd: Int) -> Bool {
+    guard pos < lineEnd && (bytes[pos] == 0x3D || bytes[pos] == 0x2D) else { return false }
+    let ch = bytes[pos]
+    var k = pos
+    while k < lineEnd && bytes[k] == ch { k += 1 }
+    while k < lineEnd && (bytes[k] == 0x20 || bytes[k] == 0x09) { k += 1 }
+    return k == lineEnd
+  }
+
+  private static func decodeUTF8ScalarAt(_ pos: Int, in bytes: [UInt8], end: Int) -> UInt32? {
+    guard pos >= 0, pos < end else { return nil }
+    let b0 = bytes[pos]
+    if b0 < 0x80 { return UInt32(b0) }
+    if (b0 & 0xE0) == 0xC0, pos + 1 < end {
+      return (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[pos + 1] & 0x3F)
+    }
+    if (b0 & 0xF0) == 0xE0, pos + 2 < end {
+      return (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[pos + 1] & 0x3F) << 6) | UInt32(bytes[pos + 2] & 0x3F)
+    }
+    if (b0 & 0xF8) == 0xF0, pos + 3 < end {
+      return (UInt32(b0 & 0x07) << 18) | (UInt32(bytes[pos + 1] & 0x3F) << 12)
+        | (UInt32(bytes[pos + 2] & 0x3F) << 6) | UInt32(bytes[pos + 3] & 0x3F)
+    }
+    return UInt32(b0)
+  }
+
+  private static func decodeUTF8ScalarBefore(_ pos: Int, in bytes: [UInt8], start bound: Int) -> UInt32? {
+    guard pos > bound else { return nil }
+    var start = pos - 1
+    var steps = 0
+    while start > bound && steps < 3 && (bytes[start] & 0xC0) == 0x80 {
+      start -= 1
+      steps += 1
+    }
+    return decodeUTF8ScalarAt(start, in: bytes, end: pos)
+  }
+
+  /// CommonMark §2.1 Unicode whitespace check (ASCII controls/space + Unicode `Zs`).
+  /// `nil` (start/end of line) counts as whitespace. Pure integer arithmetic (WASI-safe).
+  private static func isUnicodeWhitespace(_ cp: UInt32?) -> Bool {
+    guard let cp else { return true }
+    return cp == 32 || (cp >= 9 && cp <= 13) || cp == 0x00A0 || cp == 0x1680
+      || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+  }
+
   /// Iterative O(N), O(1)-stack pre-scan checking whether `markdown` exceeds
-  /// `maxDepth` block-quote/container levels (respecting fenced code blocks and
-  /// thematic breaks). Pure UTF-8 byte arithmetic (Embedded Swift / WASM safe).
+  /// `maxDepth` block-quote/container levels (respecting fenced code blocks,
+  /// CommonMark §4.6 HTML blocks, and thematic breaks). Pure UTF-8 byte arithmetic
+  /// (Embedded Swift / WASM safe).
   public static func exceedsNestingLimit(
     _ markdown: String,
     maxDepth: Int = maxServerNestingDepth
@@ -148,6 +490,9 @@ public struct MarkdownRenderer {
     var fenceChar: UInt8 = 0
     var fenceLen = 0
     var fenceContainerDepth = 0
+    var htmlBlockKind: HTMLBlockKind? = nil
+    var htmlBlockContainerDepth = 0
+    var inParagraph = false
 
     var lineStart = 0
     while lineStart <= count {
@@ -266,6 +611,7 @@ public struct MarkdownRenderer {
       if inFence {
         if matched < fenceContainerDepth {
           inFence = false
+          inParagraph = false
           while openContainers.count > matched { openContainers.removeLast() }
         } else {
           // Inside an active fenced code block: only a closing fence can exit.
@@ -282,6 +628,12 @@ public struct MarkdownRenderer {
               fPos += 1
               fCol += 1
               spaces += 1
+            } else if fPos < lineEnd && bytes[fPos] == 0x09 {
+              let tabWidth = 4 - (fCol % 4)
+              if spaces + tabWidth > 3 { break }
+              fPos += 1
+              fCol += tabWidth
+              spaces += tabWidth
             } else {
               break
             }
@@ -291,6 +643,28 @@ public struct MarkdownRenderer {
             while fPos + run < lineEnd && bytes[fPos + run] == fenceChar { run += 1 }
             if run >= fenceLen && isRestBlank(from: fPos + run, to: lineEnd) {
               inFence = false
+              inParagraph = false
+            }
+          }
+          lineStart = nextLineStart
+          continue
+        }
+      } else if let kind = htmlBlockKind {
+        if matched < htmlBlockContainerDepth {
+          htmlBlockKind = nil
+          inParagraph = false
+          while openContainers.count > matched { openContainers.removeLast() }
+        } else {
+          switch kind {
+          case .type6, .type7:
+            if isRestBlank(from: pos, to: lineEnd) {
+              htmlBlockKind = nil
+              inParagraph = false
+            }
+          case .type1, .type2, .type3, .type4, .type5:
+            if htmlBlockClosesOnLine(kind, in: bytes, from: pos, to: lineEnd) {
+              htmlBlockKind = nil
+              inParagraph = false
             }
           }
           lineStart = nextLineStart
@@ -301,6 +675,7 @@ public struct MarkdownRenderer {
       }
 
       if isRestBlank(from: pos, to: lineEnd) {
+        inParagraph = false
         lineStart = nextLineStart
         continue
       }
@@ -327,7 +702,11 @@ public struct MarkdownRenderer {
             break
           }
         }
-        if indent >= 4 || pos >= lineEnd { break }
+        if pos >= lineEnd {
+          inParagraph = false
+          break
+        }
+        if indent >= 4 { break }
 
         let b = bytes[pos]
 
@@ -347,6 +726,7 @@ public struct MarkdownRenderer {
             }
           }
           openContainers.append(.quote)
+          inParagraph = false
           if openContainers.count > maxDepth { return true }
           continue
         }
@@ -372,9 +752,20 @@ public struct MarkdownRenderer {
               fenceChar = b
               fenceLen = run
               fenceContainerDepth = openContainers.count
+              inParagraph = false
               break
             }
           }
+        }
+
+        // CommonMark §4.6 HTML block (types 1–7): fences inside HTML blocks are raw HTML, not code fences.
+        if b == 0x3C, let kind = detectHTMLBlockStart(in: bytes, from: pos, to: lineEnd, inParagraph: inParagraph) {
+          inParagraph = false
+          if !htmlBlockClosesOnLine(kind, in: bytes, from: pos, to: lineEnd) {
+            htmlBlockKind = kind
+            htmlBlockContainerDepth = openContainers.count
+          }
+          break
         }
 
         // Thematic break (`---`, `***`, `___`) takes precedence over list items.
@@ -392,7 +783,20 @@ public struct MarkdownRenderer {
             }
             k += 1
           }
-          if isTB && tbCount >= 3 { break }
+          if isTB && tbCount >= 3 {
+            inParagraph = false
+            break
+          }
+        }
+
+        // ATX heading (`#`..`######`) or Setext underline closes any open paragraph.
+        if isATXHeadingLine(in: bytes, from: pos, to: lineEnd) != nil {
+          inParagraph = false
+          break
+        }
+        if inParagraph && isSetextUnderline(in: bytes, from: pos, to: lineEnd) {
+          inParagraph = false
+          break
         }
 
         // Unordered list item (`-`, `*`, `+` followed by space/tab/EOL)
@@ -404,6 +808,7 @@ public struct MarkdownRenderer {
             let postSpaces = consumeListPostMarkerSpaces(
               pos: &pos, col: &col, partialTab: &partialTab, lineEnd: lineEnd)
             openContainers.append(.listItem(contentCol: indent + 1 + postSpaces))
+            inParagraph = false
             if openContainers.count > maxDepth { return true }
             continue
           }
@@ -424,12 +829,14 @@ public struct MarkdownRenderer {
               let postSpaces = consumeListPostMarkerSpaces(
                 pos: &pos, col: &col, partialTab: &partialTab, lineEnd: lineEnd)
               openContainers.append(.listItem(contentCol: indent + markerWidth + postSpaces))
+              inParagraph = false
               if openContainers.count > maxDepth { return true }
               continue
             }
           }
         }
 
+        inParagraph = true
         break
       }
 
@@ -536,7 +943,7 @@ public struct MarkdownRenderer {
       return reader.result
     }
 
-    private static func exceedsServerNestingSafety(_ normalized: String) -> Bool {
+    static func exceedsServerNestingSafety(_ normalized: String) -> Bool {
       exceedsNestingLimit(normalized, maxDepth: maxServerNestingDepth)
         || exceedsInlineNestingLimit(normalized, maxDepth: maxServerInlineNestingDepth)
     }
@@ -548,6 +955,71 @@ public struct MarkdownRenderer {
       let bytes = Array(normalized.utf8)
       let count = bytes.count
       if maxDepth > count / 2 { return false }
+
+      enum BlockContainer {
+        case quote
+        case listItem(contentCol: Int)
+      }
+
+      func isRestBlank(from pos: Int, to end: Int) -> Bool {
+        var k = pos
+        while k < end {
+          let b = bytes[k]
+          if b != 0x20 && b != 0x09 { return false }
+          k += 1
+        }
+        return true
+      }
+
+      func consumeListPostMarkerSpaces(
+        pos: inout Int,
+        col: inout Int,
+        partialTab: inout Int,
+        lineEnd: Int
+      ) -> Int {
+        let savedPos = pos
+        let savedCol = col
+        let savedPartial = partialTab
+        var spaces = 0
+        while spaces < 5 {
+          if partialTab > 0 {
+            partialTab -= 1
+            col += 1
+            spaces += 1
+          } else if pos < lineEnd && bytes[pos] == 0x20 {
+            pos += 1
+            col += 1
+            spaces += 1
+          } else if pos < lineEnd && bytes[pos] == 0x09 {
+            let tabWidth = 4 - (col % 4)
+            pos += 1
+            col += 1
+            spaces += 1
+            partialTab = tabWidth - 1
+          } else {
+            break
+          }
+        }
+        if spaces == 0 || pos >= lineEnd || spaces >= 5 {
+          pos = savedPos
+          col = savedCol
+          partialTab = savedPartial
+          if partialTab > 0 {
+            partialTab -= 1
+            col += 1
+          } else if pos < lineEnd && bytes[pos] == 0x20 {
+            pos += 1
+            col += 1
+          } else if pos < lineEnd && bytes[pos] == 0x09 {
+            let tabWidth = 4 - (col % 4)
+            pos += 1
+            col += 1
+            partialTab = tabWidth - 1
+          }
+          return 1
+        }
+        return spaces
+      }
 
       // Lazy O(n) shared backtick run index eliminates quadratic rescans on
       // unmatched backtick runs of distinct lengths.
@@ -561,20 +1033,14 @@ public struct MarkdownRenderer {
         return built.closingRun(after: minPos, length: length)
       }
 
-      @inline(__always)
-      func isASCIIWS(_ b: UInt8) -> Bool {
-        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
-      }
-
-      @inline(__always)
-      func isASCIIPunct(_ b: UInt8) -> Bool {
-        (b >= 33 && b <= 47) || (b >= 58 && b <= 64)
-          || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
-      }
-
+      var openContainers: [BlockContainer] = []
       var inFence = false
       var fenceChar: UInt8 = 0
       var fenceLen = 0
+      var fenceContainerDepth = 0
+      var htmlBlockKind: HTMLBlockKind? = nil
+      var htmlBlockContainerDepth = 0
+      var inParagraph = false
 
       // Per-paragraph active opener depth + closed opener count.
       var activeStar = 0
@@ -603,76 +1069,364 @@ public struct MarkdownRenderer {
         while lineEnd < count && bytes[lineEnd] != 0x0A { lineEnd += 1 }
         let nextLine = lineEnd < count ? lineEnd + 1 : count
 
-        // Strip leading blockquote prefixes & spaces to detect fences / blank lines.
-        var scan = lineStart
-        while scan < lineEnd {
-          var sp = 0
-          while scan + sp < lineEnd && sp < 4 && bytes[scan + sp] == 0x20 { sp += 1 }
-          if sp <= 3 && scan + sp < lineEnd && bytes[scan + sp] == 0x3E {
-            scan += sp + 1
-            if scan < lineEnd && bytes[scan] == 0x20 { scan += 1 }
-          } else {
+        var pos = lineStart
+        var col = 0
+        var partialTab = 0
+
+        // 1. Match existing open block containers from outermost to innermost.
+        var matched = 0
+        while matched < openContainers.count {
+          switch openContainers[matched] {
+          case .quote:
+            let savedPos = pos
+            let savedCol = col
+            let savedPartial = partialTab
+            var spaces = 0
+            while spaces < 4 {
+              if partialTab > 0 {
+                partialTab -= 1
+                col += 1
+                spaces += 1
+              } else if pos < lineEnd && bytes[pos] == 0x20 {
+                pos += 1
+                col += 1
+                spaces += 1
+              } else if pos < lineEnd && bytes[pos] == 0x09 {
+                let tabWidth = 4 - (col % 4)
+                if spaces + tabWidth > 3 { break }
+                pos += 1
+                col += tabWidth
+                spaces += tabWidth
+              } else {
+                break
+              }
+            }
+            if spaces <= 3 && pos < lineEnd && bytes[pos] == 0x3E {
+              pos += 1
+              col += 1
+              if pos < lineEnd {
+                if bytes[pos] == 0x20 {
+                  pos += 1
+                  col += 1
+                } else if bytes[pos] == 0x09 {
+                  let tabWidth = 4 - (col % 4)
+                  pos += 1
+                  col += 1
+                  partialTab = tabWidth - 1
+                }
+              }
+              matched += 1
+            } else {
+              pos = savedPos
+              col = savedCol
+              partialTab = savedPartial
+              matched = -matched - 1
+            }
+          case .listItem(let requiredCol):
+            let savedPos = pos
+            let savedCol = col
+            let savedPartial = partialTab
+            var consumed = 0
+            while consumed < requiredCol {
+              if partialTab > 0 {
+                partialTab -= 1
+                col += 1
+                consumed += 1
+              } else if pos < lineEnd && bytes[pos] == 0x20 {
+                pos += 1
+                col += 1
+                consumed += 1
+              } else if pos < lineEnd && bytes[pos] == 0x09 {
+                let tabWidth = 4 - (col % 4)
+                pos += 1
+                col += 1
+                consumed += 1
+                partialTab = tabWidth - 1
+              } else {
+                break
+              }
+            }
+            if consumed == requiredCol {
+              matched += 1
+            } else if isRestBlank(from: pos, to: lineEnd) {
+              pos = lineEnd
+              partialTab = 0
+              matched += 1
+            } else {
+              pos = savedPos
+              col = savedCol
+              partialTab = savedPartial
+              matched = -matched - 1
+            }
+          }
+          if matched < 0 {
+            matched = -(matched + 1)
             break
           }
         }
-        var lead = scan
-        while lead < lineEnd && (bytes[lead] == 0x20 || bytes[lead] == 0x09) { lead += 1 }
 
         if inFence {
-          let indent = lead - scan
-          if indent <= 3 && lead < lineEnd && bytes[lead] == fenceChar {
-            var run = 0
-            while lead + run < lineEnd && bytes[lead + run] == fenceChar { run += 1 }
-            if run >= fenceLen {
-              var k = lead + run
-              var blankAfter = true
-              while k < lineEnd {
-                if bytes[k] != 0x20 && bytes[k] != 0x09 { blankAfter = false; break }
-                k += 1
+          if matched < fenceContainerDepth {
+            inFence = false
+            inParagraph = false
+            while openContainers.count > matched { openContainers.removeLast() }
+          } else {
+            var fPos = pos
+            var fCol = col
+            var fPartial = partialTab
+            var spaces = 0
+            while spaces < 4 {
+              if fPartial > 0 {
+                fPartial -= 1
+                fCol += 1
+                spaces += 1
+              } else if fPos < lineEnd && bytes[fPos] == 0x20 {
+                fPos += 1
+                fCol += 1
+                spaces += 1
+              } else if fPos < lineEnd && bytes[fPos] == 0x09 {
+                let tabWidth = 4 - (fCol % 4)
+                if spaces + tabWidth > 3 { break }
+                fPos += 1
+                fCol += tabWidth
+                spaces += tabWidth
+              } else {
+                break
               }
-              if blankAfter { inFence = false }
+            }
+            if spaces <= 3 && fPos < lineEnd && bytes[fPos] == fenceChar {
+              var run = 0
+              while fPos + run < lineEnd && bytes[fPos + run] == fenceChar { run += 1 }
+              if run >= fenceLen && isRestBlank(from: fPos + run, to: lineEnd) {
+                inFence = false
+                inParagraph = false
+              }
+            }
+            lineStart = nextLine
+            continue
+          }
+        } else if let kind = htmlBlockKind {
+          if matched < htmlBlockContainerDepth {
+            htmlBlockKind = nil
+            inParagraph = false
+            while openContainers.count > matched { openContainers.removeLast() }
+          } else {
+            switch kind {
+            case .type6, .type7:
+              if isRestBlank(from: pos, to: lineEnd) {
+                htmlBlockKind = nil
+                inParagraph = false
+                resetParagraph()
+              }
+            case .type1, .type2, .type3, .type4, .type5:
+              if htmlBlockClosesOnLine(kind, in: bytes, from: pos, to: lineEnd) {
+                htmlBlockKind = nil
+                inParagraph = false
+              }
+            }
+            lineStart = nextLine
+            continue
+          }
+        } else {
+          while openContainers.count > matched { openContainers.removeLast() }
+        }
+
+        if isRestBlank(from: pos, to: lineEnd) {
+          resetParagraph()
+          inParagraph = false
+          lineStart = nextLine
+          continue
+        }
+
+        // 2. Peel new block containers & leaf block boundaries on this line.
+        var skipInline = false
+        var resetAfterLine = false
+        var inlineStart = pos
+        while pos < lineEnd {
+          var indent = 0
+          while indent < 4 {
+            if partialTab > 0 {
+              partialTab -= 1
+              col += 1
+              indent += 1
+            } else if pos < lineEnd && bytes[pos] == 0x20 {
+              pos += 1
+              col += 1
+              indent += 1
+            } else if pos < lineEnd && bytes[pos] == 0x09 {
+              let tabWidth = 4 - (col % 4)
+              pos += 1
+              col += 1
+              indent += 1
+              partialTab = tabWidth - 1
+            } else {
+              break
             }
           }
-          lineStart = nextLine
-          continue
-        }
+          if pos >= lineEnd {
+            resetParagraph()
+            inParagraph = false
+            skipInline = true
+            break
+          }
+          if indent >= 4 {
+            inlineStart = pos
+            break
+          }
 
-        if lead == lineEnd {
-          resetParagraph()
-          lineStart = nextLine
-          continue
-        }
+          let b = bytes[pos]
 
-        // Opening code fence?
-        if lead - scan <= 3 && (bytes[lead] == 0x60 || bytes[lead] == 0x7E) {
-          let ch = bytes[lead]
-          var run = 0
-          while lead + run < lineEnd && bytes[lead + run] == ch { run += 1 }
-          if run >= 3 {
-            var valid = true
-            if ch == 0x60 {
-              var k = lead + run
-              while k < lineEnd {
-                if bytes[k] == 0x60 { valid = false; break }
-                k += 1
+          // Block quote (`>`)
+          if b == 0x3E {
+            pos += 1
+            col += 1
+            if pos < lineEnd {
+              if bytes[pos] == 0x20 {
+                pos += 1
+                col += 1
+              } else if bytes[pos] == 0x09 {
+                let tabWidth = 4 - (col % 4)
+                pos += 1
+                col += 1
+                partialTab = tabWidth - 1
               }
             }
-            if valid {
+            openContainers.append(.quote)
+            resetParagraph()
+            inParagraph = false
+            continue
+          }
+
+          // Opening fenced code block (``` or ~~~)
+          if b == 0x60 || b == 0x7E {
+            var run = 0
+            while pos + run < lineEnd && bytes[pos + run] == b { run += 1 }
+            if run >= 3 {
+              var valid = true
+              if b == 0x60 {
+                var k = pos + run
+                while k < lineEnd {
+                  if bytes[k] == 0x60 { valid = false; break }
+                  k += 1
+                }
+              }
+              if valid {
+                resetParagraph()
+                inFence = true
+                fenceChar = b
+                fenceLen = run
+                fenceContainerDepth = openContainers.count
+                inParagraph = false
+                skipInline = true
+                break
+              }
+            }
+          }
+
+          // CommonMark §4.6 HTML block (types 1–7): prevents fences inside HTML blocks from flipping `inFence`.
+          if b == 0x3C, let kind = detectHTMLBlockStart(in: bytes, from: pos, to: lineEnd, inParagraph: inParagraph) {
+            resetParagraph()
+            inParagraph = false
+            if !htmlBlockClosesOnLine(kind, in: bytes, from: pos, to: lineEnd) {
+              htmlBlockKind = kind
+              htmlBlockContainerDepth = openContainers.count
+            }
+            skipInline = true
+            break
+          }
+
+          // Thematic break (`---`, `***`, `___`)
+          if b == 0x2D || b == 0x2A || b == 0x5F {
+            var tbCount = 0
+            var isTB = true
+            var k = pos
+            while k < lineEnd {
+              let kb = bytes[k]
+              if kb == b {
+                tbCount += 1
+              } else if kb != 0x20 && kb != 0x09 {
+                isTB = false
+                break
+              }
+              k += 1
+            }
+            if isTB && tbCount >= 3 {
               resetParagraph()
-              inFence = true
-              fenceChar = ch
-              fenceLen = run
-              lineStart = nextLine
+              inParagraph = false
+              skipInline = true
+              break
+            }
+          }
+
+          // ATX heading (`#`..`######`): still scan its inline content, then reset.
+          if let contentStart = isATXHeadingLine(in: bytes, from: pos, to: lineEnd) {
+            resetParagraph()
+            inParagraph = false
+            inlineStart = contentStart
+            resetAfterLine = true
+            break
+          }
+
+          // Setext underline closes any open paragraph.
+          if inParagraph && isSetextUnderline(in: bytes, from: pos, to: lineEnd) {
+            resetParagraph()
+            inParagraph = false
+            skipInline = true
+            break
+          }
+
+          // Unordered list item (`-`, `*`, `+` followed by space/tab/EOL)
+          if b == 0x2D || b == 0x2A || b == 0x2B {
+            let afterMarker = pos + 1
+            if afterMarker == lineEnd || bytes[afterMarker] == 0x20 || bytes[afterMarker] == 0x09 {
+              pos = afterMarker
+              col += 1
+              let postSpaces = consumeListPostMarkerSpaces(
+                pos: &pos, col: &col, partialTab: &partialTab, lineEnd: lineEnd)
+              openContainers.append(.listItem(contentCol: indent + 1 + postSpaces))
+              resetParagraph()
+              inParagraph = false
               continue
             }
           }
+
+          // Ordered list item (1–9 digits + `.` or `)` followed by space/tab/EOL)
+          if b >= 0x30 && b <= 0x39 {
+            var dEnd = pos
+            while dEnd < lineEnd && bytes[dEnd] >= 0x30 && bytes[dEnd] <= 0x39 && (dEnd - pos) < 9 {
+              dEnd += 1
+            }
+            if dEnd < lineEnd && (bytes[dEnd] == 0x2E || bytes[dEnd] == 0x29) {
+              let afterMarker = dEnd + 1
+              if afterMarker == lineEnd || bytes[afterMarker] == 0x20 || bytes[afterMarker] == 0x09 {
+                let markerWidth = afterMarker - pos
+                pos = afterMarker
+                col += markerWidth
+                let postSpaces = consumeListPostMarkerSpaces(
+                  pos: &pos, col: &col, partialTab: &partialTab, lineEnd: lineEnd)
+                openContainers.append(.listItem(contentCol: indent + markerWidth + postSpaces))
+                resetParagraph()
+                inParagraph = false
+                continue
+              }
+            }
+          }
+
+          inParagraph = true
+          inlineStart = pos
+          break
+        }
+
+        if skipInline {
+          lineStart = nextLine
+          continue
         }
 
         // Scan inline tokens on this line (skipping backslash escapes and inline code spans).
-        var i = lead
+        var i = inlineStart
         while i < lineEnd {
           let b = bytes[i]
-          if b == 0x5C && i + 1 < lineEnd && isASCIIPunct(bytes[i + 1]) {
+          if b == 0x5C && i + 1 < lineEnd && isASCIIPunctuation(bytes[i + 1]) {
             i += 2
             continue
           }
@@ -706,10 +1460,12 @@ public struct MarkdownRenderer {
             var runEnd = i + 1
             while runEnd < lineEnd && bytes[runEnd] == b { runEnd += 1 }
             let runLen = runEnd - i
-            let beforeWS = (i == lead) || isASCIIWS(bytes[i - 1])
-            let afterWS = (runEnd == lineEnd) || isASCIIWS(bytes[runEnd])
-            let beforePunct = !beforeWS && isASCIIPunct(bytes[i - 1])
-            let afterPunct = !afterWS && isASCIIPunct(bytes[runEnd])
+            let before = decodeUTF8ScalarBefore(i, in: bytes, start: inlineStart)
+            let after = decodeUTF8ScalarAt(runEnd, in: bytes, end: lineEnd)
+            let beforeWS = isUnicodeWhitespace(before)
+            let afterWS = isUnicodeWhitespace(after)
+            let beforePunct = !beforeWS && (before.map(isUnicodePunctuationOrSymbol) ?? false)
+            let afterPunct = !afterWS && (after.map(isUnicodePunctuationOrSymbol) ?? false)
             let leftFlank = !afterWS && (!afterPunct || beforeWS || beforePunct)
             let rightFlank = !beforeWS && (!beforePunct || afterWS || afterPunct)
             let canOpen: Bool
@@ -723,6 +1479,18 @@ public struct MarkdownRenderer {
             }
             if canOpen || canClose {
               func stepDelim(_ active: inout Int, _ peak: inout Int, _ closed: inout Int) -> Bool {
+                if canOpen && canClose {
+                  // Dual-flanking delimiters may fail to close prior runs (e.g.
+                  // CommonMark §6.2 rule-of-3 or mismatched GFM `~`/`~~`), so never
+                  // let them shrink the conservative active-opener depth bound.
+                  if active > 0 {
+                    closed += min(active, runLen)
+                  }
+                  active += runLen
+                  if active > peak { peak = active }
+                  if peak > maxDepth && closed > maxDepth { return true }
+                  return false
+                }
                 var remaining = runLen
                 if canClose && active > 0 {
                   let matched = min(active, remaining)
@@ -749,6 +1517,9 @@ public struct MarkdownRenderer {
             continue
           }
           i += 1
+        }
+        if resetAfterLine {
+          resetParagraph()
         }
         lineStart = nextLine
       }
