@@ -2,9 +2,9 @@ import Foundation
 import XCTest
 @testable import MarkdownUtilities
 
-final class Wave16MarkdownHardeningTests: XCTestCase {
+final class MarkdownHardeningTests: XCTestCase {
 
-  // MARK: - MD-01: 10-digit numeric lines never overflow 32-bit Int on wasm32
+  // MARK: - 10-digit numeric lines never overflow 32-bit Int on wasm32
 
   func testOrderedListTenDigitBoundaryDoesNotOverflowOrFormList() {
     // 9-digit boundary remains a valid ordered list (max 999_999_999 < Int32.max).
@@ -30,7 +30,7 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
     }
   }
 
-  // MARK: - MD-02: Bounded client tables prevent quadratic memory amplification
+  // MARK: - Bounded client tables prevent quadratic memory amplification
 
   func testHugeClientTableAmplificationFallsBackToParagraphWithinBudget() {
     // 4,096 columns x 4,096 single-cell rows would expand to ~16.8M cells (>150 MB) unbounded.
@@ -102,7 +102,7 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
     XCTAssertFalse(html.contains("<table>"))
   }
 
-  // MARK: - MD-03: Backslash-unescaped link destinations on client
+  // MARK: - Backslash-unescaped link destinations on client
 
   func testEscapedLinkDestinationsUnescapePunctuationAndBlockUnsafeSchemes() {
     // Escaped parentheses in relative paths unescape cleanly on both server and client.
@@ -148,7 +148,7 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
       "<p><a href=\"mailto:editor@example.com\">mail</a></p>")
   }
 
-  // MARK: - MD-04: Standalone <figure> without <p> vs inline <img> inside mixed elements
+  // MARK: - Standalone <figure> without <p> vs inline <img> inside mixed elements
 
   func testStandaloneImageEmitsFigureWithoutParagraphWrapper() {
     let withAttribution = MarkdownRenderer.render("![Desc | Credit](https://example.com/a.png)")
@@ -220,7 +220,7 @@ final class Wave16MarkdownHardeningTests: XCTestCase {
     }
   }
 
-  // MARK: - MD-05: Unmatched backticks in client table rows do not swallow pipes
+  // MARK: - Unmatched backticks in client table rows do not swallow pipes
 
   func testClientTableUnmatchedBackticksStillSplitColumnsWhileCodeSpansKeepPipes() {
     let unmatchedMD = """

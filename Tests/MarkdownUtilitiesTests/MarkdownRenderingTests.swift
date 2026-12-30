@@ -2,9 +2,9 @@ import Foundation
 import XCTest
 @testable import MarkdownUtilities
 
-final class Wave38MarkdownRenderingTests: XCTestCase {
+final class MarkdownRenderingTests: XCTestCase {
 
-  // MARK: - Group 1: Finding #10 (Paragraph & Heading Distinct Backtick Runs)
+  // MARK: - Paragraph & Heading Distinct Backtick Runs
 
   func testClientParagraphDistinctUnmatchedBacktickRunsStayLinear() {
     let distinctRuns = (1...1_000)
@@ -39,7 +39,7 @@ final class Wave38MarkdownRenderingTests: XCTestCase {
     XCTAssertFalse(html.contains("<code>"))
   }
 
-  // MARK: - Group 2: Finding #10 (Table Row Distinct Backtick Runs)
+  // MARK: - Table Row Distinct Backtick Runs
 
   func testClientTableRowDistinctUnmatchedBacktickRunsStayLinearAndSplitColumns() {
     let distinctRuns = (1...1_000)
@@ -62,7 +62,7 @@ final class Wave38MarkdownRenderingTests: XCTestCase {
     XCTAssertFalse(html.contains("<code>"), "Unmatched distinct backtick runs must not emit <code>")
   }
 
-  // MARK: - Group 3: Escaped Backticks & Backslashes Around Code Spans
+  // MARK: - Escaped Backticks & Backslashes Around Code Spans
 
   func testClientEscapedBacktickBeforeCodeSpanAndBackslashInsideCodeSpan() {
     // Escaped leading backtick leaves one opening backtick that matches the closing run.
@@ -96,10 +96,10 @@ final class Wave38MarkdownRenderingTests: XCTestCase {
       "<p>`a``</p>")
   }
 
-  // MARK: - Group 4: Finding #24 (CommonMark §6.2 Delimiter-Stack Emphasis)
+  // MARK: - CommonMark §6.2 Delimiter-Stack Emphasis
 
   func testClientNestedEmphasisEndingInTripleDelimitersAndCrossNesting() {
-    // Primary reproducer #24: outer strong wrapping inner em ending in `***`.
+    // Outer strong wrapping inner em ending in `***`.
     XCTAssertEqual(
       MarkdownRenderer.renderClient("**bold *inner***"),
       "<p><strong>bold <em>inner</em></strong></p>")

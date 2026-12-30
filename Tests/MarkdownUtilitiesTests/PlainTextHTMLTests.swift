@@ -1,7 +1,7 @@
 import MarkdownUtilities
 import XCTest
 
-final class Wave15PlainTextHTMLTests: XCTestCase {
+final class PlainTextHTMLTests: XCTestCase {
   func testStandaloneHTMLBlockIsRetained() {
     XCTAssertEqual(MarkdownRenderer.plainText("<div>Reading A</div>"), "<div>Reading A</div>")
     XCTAssertEqual(

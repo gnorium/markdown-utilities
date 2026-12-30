@@ -2,10 +2,10 @@ import Foundation
 import XCTest
 @testable import MarkdownUtilities
 
-/// Wave 48 Track A (WP-48B, F01): Verifies iterative stack-safe Markdown nesting
+/// Verifies iterative stack-safe Markdown nesting
 /// pre-scans (`exceedsNestingLimit`), bounded plain-text fallback on SERVER
 /// `render`, and early-stop `plainText(_:maxCharacters:)` previews.
-final class Wave48MarkdownStackSafetyTests: XCTestCase {
+final class MarkdownStackSafetyTests: XCTestCase {
 
   // MARK: - 1. Block-quote & container nesting depth boundary
 

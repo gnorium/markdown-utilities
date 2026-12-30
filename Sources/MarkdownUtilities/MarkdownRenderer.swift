@@ -20,11 +20,11 @@ public struct MarkdownRenderer {
   }
 
   /// Maximum block container nesting depth (block quotes + nested lists) allowed
-  /// before switching to bounded escaped plain-text rendering on SERVER (`F01`).
+  /// before switching to bounded escaped plain-text rendering on SERVER.
   public static let maxServerNestingDepth = 32
 
   /// Maximum nested inline emphasis/strikethrough/bracket depth allowed on SERVER
-  /// before switching to bounded escaped plain-text rendering (`F01`).
+  /// before switching to bounded escaped plain-text rendering.
   private static let maxServerInlineNestingDepth = 128
 
   /// Renders markdown to an HTML fragment string.
@@ -511,7 +511,7 @@ public struct MarkdownRenderer {
     /// Stops early once `maxCharacters` collapsed characters have been emitted
     /// (used by `LocutionsView.preview` with `500`), guarded by
     /// `exceedsNestingLimit` so deep nesting never enters recursive cmark
-    /// conversion (`F01`).
+    /// conversion.
     public static func plainText(_ markdown: String, maxCharacters: Int? = nil) -> String {
       if let maxCharacters, maxCharacters <= 0 { return "" }
       let normalized = markdown
@@ -550,7 +550,7 @@ public struct MarkdownRenderer {
       if maxDepth > count / 2 { return false }
 
       // Lazy O(n) shared backtick run index eliminates quadratic rescans on
-      // unmatched backtick runs of distinct lengths (`F27`).
+      // unmatched backtick runs of distinct lengths.
       var backticks: BacktickIndex? = nil
       func closingBacktick(after minPos: Int, length: Int) -> Int? {
         if let existing = backticks {
@@ -679,7 +679,7 @@ public struct MarkdownRenderer {
           if b == 0x60 {
             var run = 1
             while i + run < lineEnd && bytes[i + run] == 0x60 { run += 1 }
-            // Skip inline code span if closed on this line via shared O(log K) BacktickIndex (`F27`).
+            // Skip inline code span if closed on this line via shared O(log K) BacktickIndex.
             if let closing = closingBacktick(after: i + run, length: run), closing < lineEnd {
               i = closing + run
             } else {
@@ -756,7 +756,7 @@ public struct MarkdownRenderer {
     }
 
     /// Safe `<p>`-wrapped HTML-escaped plain-text fallback when a stored
-    /// Markdown body exceeds `maxServerNestingDepth` (`F01`), preserving
+    /// Markdown body exceeds `maxServerNestingDepth`, preserving
     /// paragraph and line breaks without invoking recursive cmark conversion.
     private static func renderBoundedPlainTextHTML(_ normalized: String) -> String {
       let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
@@ -797,7 +797,7 @@ public struct MarkdownRenderer {
       return paragraphs.joined(separator: "\n")
     }
 
-    /// Grapheme-safe whitespace-collapsing plain-text accumulator (`F26`).
+    /// Grapheme-safe whitespace-collapsing plain-text accumulator.
     /// Keeps the trailing extended grapheme cluster open across inline-node
     /// boundaries so combining marks (e.g. `` `a` `` + U+0301), ZWJ sequences,
     /// and regional indicators never split at `maxCharacters`.
@@ -953,7 +953,7 @@ public struct MarkdownRenderer {
     /// Pre-slices very large Markdown inputs on a safe top-level blank-line
     /// boundary once generous non-syntax content has accumulated (and no
     /// reference-style link pattern was seen), avoiding full-body AST allocation
-    /// for 500-character previews (`F01`, `F25`).
+    /// for 500-character previews.
     private static func sliceForPlainTextPreview(_ normalized: String, maxCharacters: Int) -> String? {
       let byteCount = normalized.utf8.count
       guard maxCharacters < byteCount else { return nil }
@@ -1060,8 +1060,8 @@ public struct MarkdownRenderer {
     }
 
     /// Original UTF-8 line index for SERVER `swift-markdown` AST inspection:
-    /// preserves raw escapes for heading IDs (`F36`) and video `@[...]` markers
-    /// (`F41`), and determines CommonMark §5.3 tight vs. loose lists (`F39`).
+    /// preserves raw escapes for heading IDs and video `@[...]` markers,
+    /// and determines CommonMark §5.3 tight vs. loose lists.
     fileprivate struct ServerSourceIndex {
       let bytes: [UInt8]
       let lineStarts: [Int]
@@ -1255,7 +1255,7 @@ public struct MarkdownRenderer {
         return block.range?.upperBound.line
       }
 
-      /// CommonMark §5.3 list tightness computed at the list-container level (`F39`).
+      /// CommonMark §5.3 list tightness computed at the list-container level.
       func isTightList(_ list: any ListItemContainer) -> Bool {
         var qDepth = 0
         var ancestor = list.parent
@@ -1300,7 +1300,7 @@ public struct MarkdownRenderer {
       }
 
       /// Identifies `{#custom-id}` against original source bytes BEFORE backslash
-      /// unescaping (`F36`), reused identically across HTML and plain-text output.
+      /// unescaping, reused identically across HTML and plain-text output.
       func extractHeadingParts(
         _ heading: Heading
       ) -> (children: [any Markup], trailingText: String?, id: String?) {
@@ -1356,7 +1356,7 @@ public struct MarkdownRenderer {
       }
 
       /// Returns `true` iff `text` ends with a literal, unescaped `@` immediately
-      /// preceding a bracketed `[label](dest)` / `[label][ref]` `Link` (`F41`).
+      /// preceding a bracketed `[label](dest)` / `[label][ref]` `Link`.
       func isUnescapedTrailingAt(_ text: Text, before link: Link) -> Bool {
         guard !link.isAutolink else { return false }
         guard text.string.utf8.last == 0x40 /* '@' */ else { return false }
@@ -2111,7 +2111,7 @@ extension MarkdownRenderer {
           continue
         }
 
-        // 2. ATX heading (`#`..`######` + space/tab/EOL, optional closing `#`s, `F32`)
+        // 2. ATX heading (`#`..`######` + space/tab/EOL, optional closing `#`s)
         if b == 0x23, let atx = parseATXHeadingBytes(cursor.bytes, from: peek.nextPos) {
           ensureUnmatchedClosed()
           closeOpenListsAtTip()
@@ -2148,7 +2148,7 @@ extension MarkdownRenderer {
           break
         }
 
-        // 5. List item (`-`, `*`, `+`, or `1-9 digits + '.' / ')'`, `F33` + `F37`)
+        // 5. List item (`-`, `*`, `+`, or `1-9 digits + '.' / ')'`)
         if currentContainerDepth() < maxClientDepth,
           let listMarker = parseClientListMarker(
             cursor: cursor,
@@ -2214,7 +2214,7 @@ extension MarkdownRenderer {
       }
 
       if currentTipIsPara {
-        // Paragraph continuation (including eligible lazy blockquote/list continuations, `F34`).
+        // Paragraph continuation (including eligible lazy blockquote/list continuations).
         nodes[tipIdx].lines.append(stripLeadingSpacesAndTabs(cursor.remainingString()))
         clearEndsWithBlankOnOpenChain()
         continue
@@ -2571,7 +2571,7 @@ extension MarkdownRenderer {
         return nil
       }
       if interruptingParagraph && number != 1 {
-        // CommonMark §5.2: only an ordered list starting with 1 may interrupt a paragraph (`F33`).
+        // CommonMark §5.2: only an ordered list starting with 1 may interrupt a paragraph.
         return nil
       }
       kind = .ordered(delimiter: bytes[dEnd], start: number)
@@ -2630,7 +2630,7 @@ extension MarkdownRenderer {
   }
 
   /// Consumes a GFM task-list marker (`[ ] `, `[x] `, `[X] `) at the start of a
-  /// list item's opening line (`F37`).
+  /// list item's opening line.
   private static func consumeTaskListCheckbox(_ cursor: inout ClientLineCursor) -> ClientCheckbox? {
     let peek = cursor.peekIndent()
     guard peek.indent < 4 else { return nil }
@@ -2765,7 +2765,7 @@ extension MarkdownRenderer {
     var end = bytes.count
     while end > 0 && (bytes[end - 1] == 32 || bytes[end - 1] == 9) { end -= 1 }
     guard end >= 4, bytes[end - 1] == 125 /* '}' */ else { return (text, nil) }
-    // Escaped closing brace (`\}`) is literal text, not a heading identifier (`F36`).
+    // Escaped closing brace (`\}`) is literal text, not a heading identifier.
     var closeBackslashes = 0
     var cb = end - 2
     while cb >= 0 && bytes[cb] == 92 {
@@ -2944,7 +2944,7 @@ extension MarkdownRenderer {
     let columnCount = alignments.count
     guard columnCount > 0, remainingTableBytes > 0 else { return nil }
 
-    // Resolve horizontal `||` colspans in header and body rows, plus vertical `^` rowspans (`F38`).
+    // Resolve horizontal `||` colspans in header and body rows, plus vertical `^` rowspans.
     var headerCells = rawHeaderCells
     var hc = 1
     while hc < headerCells.count {
@@ -3120,7 +3120,7 @@ extension MarkdownRenderer {
 
     // swiftformat:disable all
     /// Coalesced Unicode 17.0 General Category P (Pc/Pd/Pe/Pf/Pi/Po/Ps) and
-    /// S (Sc/Sk/Sm/So) ranges for U+0080...U+10FFFF (CommonMark §2.1, `F29`).
+    /// S (Sc/Sk/Sm/So) ranges for U+0080...U+10FFFF (CommonMark §2.1).
     /// Pure integer table: zero stdlib normalization tables (Embedded Swift / WASM safe).
     private static let unicodePunctuationAndSymbolRanges: [(UInt32, UInt32)] = [
       (0xA1,0xA9),(0xAB,0xAC),(0xAE,0xB1),(0xB4,0xB4),(0xB6,0xB8),(0xBB,0xBB),(0xBF,0xBF),(0xD7,0xD7),
@@ -3190,7 +3190,7 @@ extension MarkdownRenderer {
     // swiftformat:enable all
 
     /// CommonMark §2.1 Unicode punctuation check (General Categories P* + S*).
-    /// Pure integer binary search (Embedded Swift / WASM safe, `F29`).
+    /// Pure integer binary search (Embedded Swift / WASM safe).
     static func isUnicodePunctuationOrSymbol(_ cp: UInt32) -> Bool {
       if cp < 0x80 { return isASCIIPunctuation(UInt8(cp)) }
       var lo = 0
@@ -3211,7 +3211,7 @@ extension MarkdownRenderer {
 
     /// Percent-encodes literal ASCII spaces (`0x20` -> `%20`) in parsed link
     /// destinations (e.g. `<...>` angle-bracket destinations) while keeping
-    /// control bytes (`< 0x20`, `0x7F`) untouched for `isSafeDestination` (`F28`).
+    /// control bytes (`< 0x20`, `0x7F`) untouched for `isSafeDestination`.
     static func normalizeDestination(_ destination: String) -> String {
       let bytes = Array(destination.utf8)
       var hasSpace = false
@@ -3242,7 +3242,7 @@ extension MarkdownRenderer {
     /// Bounded CommonMark §6.3 inline link destination + optional title scanner
     /// supporting angle-bracket `<...>` destinations, balanced bare `(...)`
     /// destinations (up to 32 levels), backslash-escaped ASCII punctuation, and
-    /// `"..."` / `'...'` / `(...)` titles (`F28`). Pure UTF-8 byte arithmetic.
+    /// `"..."` / `'...'` / `(...)` titles. Pure UTF-8 byte arithmetic.
     private static func parseClientInlineLink(
       in bytes: [UInt8],
       afterOpenParen start: Int,
@@ -3447,7 +3447,7 @@ extension MarkdownRenderer {
     }
 
     // Packed sorted HTML5 named character reference table (2,125 CommonMark 0.31.2
-    // / HTML5 entities matching swift-cmark `entities.inc`, `F31`).
+    // / HTML5 entities matching swift-cmark `entities.inc`).
     // Format: `~<name> <utf8-value>~...~` (neither `~` nor ` ` occurs in names or values).
     // Pure StaticString binary search: zero heap allocations, zero stdlib normalization (WASI-safe).
     // swiftformat:disable all
@@ -3933,7 +3933,7 @@ extension MarkdownRenderer {
     }
 
     /// Decodes a CommonMark §2.5 numeric or HTML5 named character reference
-    /// beginning at `bytes[start] == '&'` (`F31`). Returns the index past `;` on match.
+    /// beginning at `bytes[start] == '&'`. Returns the index past `;` on match.
     private static func decodeCharacterReference(
       in bytes: [UInt8],
       at start: Int,
@@ -4436,7 +4436,7 @@ extension MarkdownRenderer {
       }
 
       /// CommonMark §6.1 code-span normalization: convert `\n` to space and strip
-      /// a single paired leading/trailing space when content is not all spaces (`F29`).
+      /// a single paired leading/trailing space when content is not all spaces.
       func normalizedCodeSpanBytes(_ start: Int, _ end: Int) -> [UInt8] {
         let len = end - start
         if len <= 0 { return [] }
@@ -4522,7 +4522,7 @@ extension MarkdownRenderer {
             let oCount = delims[matchedOpener].count
             let cCount = delims[closer].count
             // CommonMark 0.31.2 §6.2: consume 2 (<strong>) whenever both opener and closer
-            // have >= 2 delimiters, otherwise 1 (<em>) so `***x***` nests `<em><strong>x</strong></em>` (`F40`).
+            // have >= 2 delimiters, otherwise 1 (<em>) so `***x***` nests `<em><strong>x</strong></em>`.
             let useDelims = (oCount >= 2 && cCount >= 2) ? 2 : 1
             let tag: UInt8 = useDelims == 2 ? 2 : 1
 
@@ -4666,7 +4666,7 @@ extension MarkdownRenderer {
         return String(decoding: out, as: UTF8.self)
       }
 
-      // Phase 1: linear inline tokenization with balanced bracket stack (`F29`, `F30`, `F31`, `F35`, `F41`).
+      // Phase 1: linear inline tokenization with balanced bracket stack.
       var noCloseParen = false
       let budgetMul = bytes.count.multipliedReportingOverflow(by: 2)
       var parenScanBudget = budgetMul.overflow ? Int.max : budgetMul.partialValue
@@ -4815,7 +4815,7 @@ extension MarkdownRenderer {
                     linkHTML = renderedLabel
                   }
                   pieces.append(.link(html: linkHTML, plainText: plainLabel))
-                  // CommonMark §6.3: links may not contain other links; deactivate outer link/video openers (`F30`, `F41`).
+                  // CommonMark §6.3: links may not contain other links; deactivate outer link/video openers.
                   var bIdx = bracketStack.count - 1
                   while bIdx >= 0 {
                     switch bracketStack[bIdx].kind {
@@ -5492,7 +5492,7 @@ extension MarkdownRenderer {
     }
 
     mutating func visitTableCell(_ tableCell: Table.Cell) {
-      // Suppress parser-generated zero-span continuation cells (`^` / `||`, `F38`).
+      // Suppress parser-generated zero-span continuation cells (`^` / `||`).
       guard tableCell.colspan > 0 && tableCell.rowspan > 0 else { return }
       let tagName = tableCell.parent is Table.Head ? "th" : "td"
       var style = ""

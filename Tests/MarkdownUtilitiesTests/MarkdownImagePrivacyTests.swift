@@ -1,13 +1,12 @@
 import XCTest
 @testable import MarkdownUtilities
 
-/// Wave 43 (`WP-43D`, Finding `F16`):
 /// Verifies WASI-safe `MarkdownRenderer.ImagePolicy` (`.sameOriginOnly` vs
 /// `.allowRemoteNoReferrer`) blocks automatic third-party image loads by
 /// converting remote `http://`/`https://` images into explicit reader-activated
 /// links under `.sameOriginOnly`, preserves same-origin/relative images, and
 /// attaches `referrerpolicy="no-referrer"` on permitted remote `<img>` elements.
-final class Wave43MarkdownImagePrivacyTests: XCTestCase {
+final class MarkdownImagePrivacyTests: XCTestCase {
 
   func testIsRemoteURLClassifiesHTTPAndHTTPSCaseInsensitively() {
     XCTAssertTrue(MarkdownRenderer.isRemoteURL("https://tracker.example/p.png"))

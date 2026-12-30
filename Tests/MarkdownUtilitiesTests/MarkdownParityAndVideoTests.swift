@@ -2,9 +2,9 @@ import Foundation
 import XCTest
 @testable import MarkdownUtilities
 
-final class Wave58MarkdownParityAndVideoTests: XCTestCase {
+final class MarkdownParityAndVideoTests: XCTestCase {
 
-  // MARK: - F25: Overflow-safe plainText preview slicing and nesting depth bounds
+  // MARK: - Overflow-safe plainText preview slicing and nesting depth bounds
 
   func testExtremeMaxCharactersDoNotOverflowOrTrap() {
     XCTAssertEqual(MarkdownRenderer.plainText("hello world", maxCharacters: Int.max), "hello world")
@@ -18,7 +18,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertEqual(MarkdownRenderer.render("x"), "<p>x</p>")
   }
 
-  // MARK: - F26: Grapheme-safe plainText truncation across inline boundaries
+  // MARK: - Grapheme-safe plainText truncation across inline boundaries
 
   func testPlainTextTruncationPreservesExtendedGraphemeClustersAcrossInlineNodes() {
     // Combining acute accent (U+0301) attached across code-span / emphasis boundaries.
@@ -63,7 +63,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertTrue(largePreview.hasSuffix("a\u{0301}"))
   }
 
-  // MARK: - F27: Linear-time server backtick pre-scan on distinct unmatched runs
+  // MARK: - Linear-time server backtick pre-scan on distinct unmatched runs
 
   func testServerDistinctUnmatchedBacktickRunsStayLinear() {
     let distinctRuns = (1...1_000)
@@ -80,7 +80,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertTrue(plain.hasPrefix("` `` ```"))
   }
 
-  // MARK: - F28: Disabled smart typography on server matches literal client output
+  // MARK: - Disabled smart typography on server matches literal client output
 
   func testSmartTypographyIsDisabledAcrossServerClientAndPlainText() {
     let md = #"a...b "quoted" 'single' -- ---"#
@@ -91,7 +91,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertEqual(MarkdownRenderer.plainText(md), md)
   }
 
-  // MARK: - F29: Paragraph-level client inline parsing and CommonMark §6.1 code spans
+  // MARK: - Paragraph-level client inline parsing and CommonMark §6.1 code spans
 
   func testMultilineInlinesAndCodeSpanNormalizationParity() {
     let samples: [(String, String)] = [
@@ -115,7 +115,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F30: Balanced client bracket stack & no nested links
+  // MARK: - Balanced client bracket stack & no nested links
 
   func testBalancedBracketsAndNestedLinkProhibitionParity() {
     let samples: [(String, String)] = [
@@ -136,7 +136,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F31: HTML5 entity & numeric character reference decoding without double-escaping
+  // MARK: - HTML5 entity & numeric character reference decoding without double-escaping
 
   func testHTML5CharacterReferencesAndSchemeBypassDefenseParity() {
     let samples: [(String, String)] = [
@@ -168,7 +168,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F32: Indentation-first block parsing, ATX tabs/closing hashes, Setext headings
+  // MARK: - Indentation-first block parsing, ATX tabs/closing hashes, Setext headings
 
   func testIndentedCodeATXClosingHashesAndSetextHeadingsParity() {
     let samples: [(String, String)] = [
@@ -189,7 +189,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F33: Nested lists, marker families, delimiters, and ordered interruption rules
+  // MARK: - Nested lists, marker families, delimiters, and ordered interruption rules
 
   func testListNestingMarkerFamiliesAndInterruptionRulesParity() {
     let samples: [(String, String)] = [
@@ -217,7 +217,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F34: CommonMark §5.1 lazy blockquote continuations
+  // MARK: - CommonMark §5.1 lazy blockquote continuations
 
   func testBlockquoteLazyContinuationsParity() {
     let samples: [(String, String)] = [
@@ -237,7 +237,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F35: Image destination normalization, empty alt="", and optional title
+  // MARK: - Image destination normalization, empty alt="", and optional title
 
   func testImageDestinationNormalizationAltAndTitleParity() {
     let samples: [(String, String)] = [
@@ -277,7 +277,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertFalse(clientUnsafe.contains("javascript:"), clientUnsafe)
   }
 
-  // MARK: - F36: Escaped heading IDs preserved and real {#id} stripped from plainText
+  // MARK: - Escaped heading IDs preserved and real {#id} stripped from plainText
 
   func testEscapedHeadingIDsAndPlainTextStrippingParity() {
     let cases: [(md: String, html: String, plain: String)] = [
@@ -296,7 +296,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F37: GFM task list checkboxes on server, client, and plainText
+  // MARK: - GFM task list checkboxes on server, client, and plainText
 
   func testGFMTaskListCheckboxesParity() {
     let tightMD = "- [x] Done\n- [ ] Todo\n- [X] Upper"
@@ -324,7 +324,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertEqual(MarkdownRenderer.renderClient(looseMD), expectedLoose)
   }
 
-  // MARK: - F38: Table colspan (`||`) and rowspan (`^`) spans on server & client
+  // MARK: - Table colspan (`||`) and rowspan (`^`) spans on server & client
 
   func testTableRowspanAndColspanParity() {
     let rowspanMD = """
@@ -362,7 +362,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     XCTAssertEqual(MarkdownRenderer.renderClient(headerColspanMD), expectedHeaderColspan)
   }
 
-  // MARK: - F39: CommonMark §5.3 tight vs. loose list semantics on server & client
+  // MARK: - CommonMark §5.3 tight vs. loose list semantics on server & client
 
   func testTightAndLooseListSemanticsParity() {
     let samples: [(String, String)] = [
@@ -381,7 +381,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F40: CommonMark §6.2 triple-delimiter emphasis nesting parity
+  // MARK: - CommonMark §6.2 triple-delimiter emphasis nesting parity
 
   func testTripleDelimiterEmphasisNestingParity() {
     for md in ["***x***", "___x___"] {
@@ -391,7 +391,7 @@ final class Wave58MarkdownParityAndVideoTests: XCTestCase {
     }
   }
 
-  // MARK: - F41: `@[Caption | Author](/v.mp4)` video syntax across server, client, policy, and plainText
+  // MARK: - `@[Caption | Author](/v.mp4)` video syntax across server, client, policy, and plainText
 
   func testVideoExtensionRenderingPolicyAndPlainTextParity() {
     let sameOriginSamples: [(String, String)] = [

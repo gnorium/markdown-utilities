@@ -2,20 +2,20 @@ import Foundation
 import XCTest
 @testable import MarkdownUtilities
 
-/// Wave 50 Track B (`WP-50J`, Findings `F28`, `F29`):
-/// - `F28`: CommonMark §6.3 inline link destination + optional title parsing
+/// Regression tests for CommonMark inline links and Unicode punctuation flanking:
+/// - CommonMark §6.3 inline link destination + optional title parsing
 ///   (`"..."`, `'...'`, `(...)`, `<angle-bracket>`, balanced parens, escaped
 ///   punctuation) with full server/client parity and linear-time bounds.
-/// - `F29`: Complete Unicode General Category P + S table (CommonMark §2.1)
+/// - Complete Unicode General Category P + S table (CommonMark §2.1)
 ///   for client emphasis flanking across Arabic, Devanagari, Hebrew, CJK, and
 ///   Unicode symbols.
-final class Wave50MarkdownLinksAndUnicodePunctuationTests: XCTestCase {
+final class MarkdownLinksAndUnicodePunctuationTests: XCTestCase {
 
-  // MARK: - F28: CommonMark §6.3 Inline Links & Titles (Client / Server Parity)
+  // MARK: - CommonMark §6.3 Inline Links & Titles (Client / Server Parity)
 
   func testInlineLinkWithTitlesDestinationsAndEscapesMatchesServerAndClient() {
     let cases: [(markdown: String, expected: String)] = [
-      // Audit F28 primary reproducer: double-quoted title.
+      // Double-quoted title.
       (
         #"[Source](/record "Edition")"#,
         #"<p><a href="/record" title="Edition">Source</a></p>"#
@@ -139,7 +139,7 @@ final class Wave50MarkdownLinksAndUnicodePunctuationTests: XCTestCase {
     XCTAssertFalse(html3.contains("<a "))
   }
 
-  // MARK: - F29: Unicode General Category P + S Table & Multilingual Emphasis
+  // MARK: - Unicode General Category P + S Table & Multilingual Emphasis
 
   func testUnicodePunctuationAndSymbolTableMatchesSwiftStdlibAcrossAllScalars() {
     for raw in UInt32(0)...UInt32(0x10FFFF) {
@@ -164,7 +164,7 @@ final class Wave50MarkdownLinksAndUnicodePunctuationTests: XCTestCase {
 
   func testMultilingualPunctuationEmphasisMatchesServerAndClient() {
     let cases: [(markdown: String, expected: String)] = [
-      // Audit F29 primary reproducer: Arabic comma U+060C.
+      // Arabic comma U+060C.
       ("نص،_مهم_", "<p>نص،<em>مهم</em></p>"),
       ("_مهم_،نص", "<p><em>مهم</em>،نص</p>"),
       ("نص،__مهم__", "<p>نص،<strong>مهم</strong></p>"),
