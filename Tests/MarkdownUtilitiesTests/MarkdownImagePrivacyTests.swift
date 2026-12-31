@@ -183,4 +183,17 @@ final class MarkdownImagePrivacyTests: XCTestCase {
     let clientRendered = MarkdownRenderer.renderClient("![beacon](https://tracker.example/p.png)")
     XCTAssertFalse(clientRendered.contains("<img"), clientRendered)
   }
+
+  func testRenderDefaultsToSameOriginOnly() {
+    let remoteImage = MarkdownRenderer.render("![beacon](https://tracker.example/p.png)")
+    XCTAssertFalse(remoteImage.contains("<img"), remoteImage)
+    XCTAssertTrue(remoteImage.contains("class=\"markdown-external-image\""), remoteImage)
+
+    let remoteVideo = MarkdownRenderer.render("@[clip](https://tracker.example/v.mp4)")
+    XCTAssertFalse(remoteVideo.contains("<video"), remoteVideo)
+    XCTAssertTrue(remoteVideo.contains("class=\"markdown-external-video\""), remoteVideo)
+
+    let localImage = MarkdownRenderer.render("![local](/images/local.png)")
+    XCTAssertTrue(localImage.contains("<img src=\"/images/local.png\""), localImage)
+  }
 }

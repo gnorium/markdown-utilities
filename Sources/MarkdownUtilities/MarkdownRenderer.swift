@@ -41,16 +41,14 @@ public struct MarkdownRenderer {
   /// same text may stand on a page more than once.
   public static func render(
     _ markdown: String,
-    imagePolicy: ImagePolicy = .allowRemoteNoReferrer,
+    imagePolicy: ImagePolicy = .sameOriginOnly,
     codeBlock: ((String, String) -> String)? = nil
   ) -> String {
     #if CLIENT
       let _ = codeBlock
       return renderClient(markdown, imagePolicy: imagePolicy)
     #elseif SERVER
-      let normalized = markdown
-        .replacingOccurrences(of: "\r\n", with: "\n")
-        .replacingOccurrences(of: "\r", with: "\n")
+      let normalized = normalizeLineEndings(markdown)
       if exceedsServerNestingSafety(normalized) {
         return renderBoundedPlainTextHTML(normalized)
       }
@@ -63,6 +61,39 @@ public struct MarkdownRenderer {
     #else
       #error("MarkdownRenderer requires either CLIENT or SERVER to be defined")
     #endif
+  }
+
+  /// Normalizes `\r\n` and standalone `\r` to `\n` at the UTF-8 byte level so
+  /// combining marks after `\r` (e.g. `\r\u{0301}`) never bypass normalization.
+  /// Pure byte scan: zero stdlib Unicode normalization tables (WASI-safe).
+  private static func normalizeLineEndings(_ markdown: String) -> String {
+    var hasCR = false
+    for b in markdown.utf8 {
+      if b == 0x0D {
+        hasCR = true
+        break
+      }
+    }
+    if !hasCR { return markdown }
+    let bytes = Array(markdown.utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+      let b = bytes[i]
+      if b == 0x0D {
+        out.append(0x0A)
+        if i + 1 < bytes.count && bytes[i + 1] == 0x0A {
+          i += 2
+        } else {
+          i += 1
+        }
+      } else {
+        out.append(b)
+        i += 1
+      }
+    }
+    return String(decoding: out, as: UTF8.self)
   }
 
   /// CommonMark 0.31.2 §4.6 HTML block kinds (types 1–7). Plain enum (no raw
@@ -921,9 +952,7 @@ public struct MarkdownRenderer {
     /// conversion.
     public static func plainText(_ markdown: String, maxCharacters: Int? = nil) -> String {
       if let maxCharacters, maxCharacters <= 0 { return "" }
-      let normalized = markdown
-        .replacingOccurrences(of: "\r\n", with: "\n")
-        .replacingOccurrences(of: "\r", with: "\n")
+      let normalized = normalizeLineEndings(markdown)
       if exceedsServerNestingSafety(normalized) {
         return iterativePlainText(normalized, maxCharacters: maxCharacters)
       }
@@ -1270,6 +1299,10 @@ public struct MarkdownRenderer {
             break
           }
           if indent >= 4 {
+            if !inParagraph {
+              resetParagraph()
+              skipInline = true
+            }
             inlineStart = pos
             break
           }
@@ -1530,24 +1563,25 @@ public struct MarkdownRenderer {
     /// Markdown body exceeds `maxServerNestingDepth`, preserving
     /// paragraph and line breaks without invoking recursive cmark conversion.
     private static func renderBoundedPlainTextHTML(_ normalized: String) -> String {
-      let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+      let bytes = Array(normalized.utf8)
+      let count = bytes.count
       var paragraphs: [String] = []
       var currentLines: [String] = []
 
-      func escape(_ s: Substring) -> String {
-        var out = ""
-        out.reserveCapacity(s.utf8.count)
-        for ch in s {
-          switch ch {
-          case "&": out.append("&amp;")
-          case "<": out.append("&lt;")
-          case ">": out.append("&gt;")
-          case "\"": out.append("&quot;")
-          case "'": out.append("&#39;")
-          default: out.append(ch)
+      func escapeBytes(_ slice: ArraySlice<UInt8>) -> String {
+        var out: [UInt8] = []
+        out.reserveCapacity(slice.count)
+        for b in slice {
+          switch b {
+          case 38: out.append(contentsOf: [38, 97, 109, 112, 59])        // &amp;
+          case 60: out.append(contentsOf: [38, 108, 116, 59])            // &lt;
+          case 62: out.append(contentsOf: [38, 103, 116, 59])            // &gt;
+          case 34: out.append(contentsOf: [38, 113, 117, 111, 116, 59])  // &quot;
+          case 39: out.append(contentsOf: [38, 35, 51, 57, 59])          // &#39;
+          default: out.append(b)
           }
         }
-        return out
+        return String(decoding: out, as: UTF8.self)
       }
 
       func flushParagraph() {
@@ -1556,13 +1590,26 @@ public struct MarkdownRenderer {
         currentLines.removeAll(keepingCapacity: true)
       }
 
-      for line in lines {
-        let isBlank = line.allSatisfy { $0 == " " || $0 == "\t" }
+      var lineStart = 0
+      while lineStart <= count {
+        var lineEnd = lineStart
+        while lineEnd < count && bytes[lineEnd] != 0x0A { lineEnd += 1 }
+        var isBlank = true
+        var i = lineStart
+        while i < lineEnd {
+          if bytes[i] != 0x20 && bytes[i] != 0x09 {
+            isBlank = false
+            break
+          }
+          i += 1
+        }
         if isBlank {
           flushParagraph()
         } else {
-          currentLines.append(escape(line))
+          currentLines.append(escapeBytes(bytes[lineStart..<lineEnd]))
         }
+        if lineEnd >= count { break }
+        lineStart = lineEnd + 1
       }
       flushParagraph()
       return paragraphs.joined(separator: "\n")
@@ -2126,6 +2173,89 @@ public struct MarkdownRenderer {
         return (prefixChildren, unescapedTail.isEmpty ? nil : unescapedTail, id)
       }
 
+      /// Peels up to `quoteDepth` blockquote prefixes (`<= 3` spaces/tabs + `>` +
+      /// optional 1 space/tab) and leading ASCII spaces/tabs on `line`, returning
+      /// the byte offset where stripped inline content starts on that line.
+      private func strippedContentStart(at line: Int, quoteDepth: Int) -> Int? {
+        guard line >= 1 && line <= lineStarts.count else { return nil }
+        var pos = lineStarts[line - 1]
+        let end = lineEnds[line - 1]
+        var col = 0
+        var partialTab = 0
+        var q = 0
+        while q < quoteDepth {
+          var spaces = 0
+          let savedPos = pos
+          let savedCol = col
+          let savedPartial = partialTab
+          while spaces < 4 {
+            if partialTab > 0 {
+              partialTab -= 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x20 {
+              pos += 1
+              col += 1
+              spaces += 1
+            } else if pos < end && bytes[pos] == 0x09 {
+              let tw = 4 - (col % 4)
+              if spaces + tw > 3 { break }
+              pos += 1
+              col += tw
+              spaces += tw
+            } else {
+              break
+            }
+          }
+          if spaces <= 3 && pos < end && bytes[pos] == 0x3E {
+            pos += 1
+            col += 1
+            if pos < end {
+              if bytes[pos] == 0x20 {
+                pos += 1
+                col += 1
+              } else if bytes[pos] == 0x09 {
+                let tw = 4 - (col % 4)
+                pos += 1
+                col += 1
+                partialTab = tw - 1
+              }
+            }
+            q += 1
+          } else {
+            pos = savedPos
+            col = savedCol
+            partialTab = savedPartial
+            break
+          }
+        }
+        while pos < end && (bytes[pos] == 0x20 || bytes[pos] == 0x09) {
+          pos += 1
+        }
+        return pos
+      }
+
+      /// Returns whether `bytes[linkByte]` is `'['` immediately preceded by an
+      /// unescaped literal `'@'` within `floorBound..<lineEnd`, or `nil` when
+      /// `linkByte` does not point to `'['`.
+      private func isUnescapedAtBeforeBracket(
+        at linkByte: Int, floorBound: Int, lineEnd: Int
+      ) -> Bool? {
+        guard linkByte > floorBound && linkByte < lineEnd && bytes[linkByte] == 0x5B /* '[' */ else {
+          return nil
+        }
+        guard bytes[linkByte - 1] == 0x40 /* '@' */ else {
+          return false
+        }
+        var bs = 0
+        var k = linkByte - 2
+        while k >= floorBound && bytes[k] == 0x5C {
+          bs += 1
+          k -= 1
+        }
+        return bs % 2 == 0
+      }
+
       /// Returns `true` iff `text` ends with a literal, unescaped `@` immediately
       /// preceding a bracketed `[label](dest)` / `[label][ref]` `Link`.
       func isUnescapedTrailingAt(_ text: Text, before link: Link) -> Bool {
@@ -2135,38 +2265,75 @@ public struct MarkdownRenderer {
           return true
         }
         guard textRange.upperBound == linkRange.lowerBound else { return false }
-        if let linkBytes = slice(linkRange), !linkBytes.isEmpty {
-          if linkBytes[0] != 0x5B /* '[' */ { return false }
+        let line = linkRange.lowerBound.line
+        guard line >= 1 && line <= lineStarts.count else { return false }
+
+        // Resolve the enclosing leaf block and blockquote depth so continuation
+        // lines inside blockquotes/lists anchor to the exact column of `link`
+        // despite cmark's fixed first-line `block_offset`.
+        var leafBlock: (any Markup)? = link.parent
+        while let current = leafBlock {
+          if current is Paragraph || current is Heading || current is Table.Cell {
+            break
+          }
+          leafBlock = current.parent
         }
-        if let textBytes = slice(textRange), !textBytes.isEmpty {
-          if textBytes[textBytes.count - 1] == 0x40 /* '@' */ {
-            var bs = 0
-            var k = textBytes.count - 2
-            while k >= 0 && textBytes[k] == 0x5C {
-              bs += 1
-              k -= 1
+        var qDepth = 0
+        var ancestor = leafBlock?.parent
+        while let current = ancestor {
+          if current is BlockQuote { qDepth += 1 }
+          ancestor = current.parent
+        }
+
+        let lineStart = lineStarts[line - 1]
+        let lineEnd = lineEnds[line - 1]
+
+        if let blockRange = leafBlock?.range, line > blockRange.lowerBound.line {
+          if let contentStart = strippedContentStart(at: line, quoteDepth: qDepth) {
+            let blockOffset = blockRange.lowerBound.column - 1
+            let relOffset = (linkRange.lowerBound.column - 1) - blockOffset
+            let linkByte = contentStart + relOffset
+            if let result = isUnescapedAtBeforeBracket(
+              at: linkByte, floorBound: contentStart, lineEnd: lineEnd)
+            {
+              return result
             }
-            return bs % 2 == 0
           }
-          if MarkdownRenderer.unescapeMarkdownText(textBytes) == text.string {
-            return false
-          }
-        }
-        if let lineSlice = lineBytes(at: textRange.upperBound.line) {
-          let lineArr = Array(lineSlice)
-          var i = 0
-          while i + 1 < lineArr.count {
-            if lineArr[i] == 0x40 && lineArr[i + 1] == 0x5B {
-              var bs = 0
-              var k = i - 1
-              while k >= 0 && lineArr[k] == 0x5C { bs += 1; k -= 1 }
-              if bs % 2 == 0 { return true }
+        } else {
+          let linkByte = lineStart + (linkRange.lowerBound.column - 1)
+          let matchesRawText = slice(textRange).map {
+            MarkdownRenderer.unescapeMarkdownText($0) == text.string
+          } ?? false
+          if matchesRawText || leafBlock?.range?.upperBound.line == line {
+            if let result = isUnescapedAtBeforeBracket(
+              at: linkByte, floorBound: lineStart, lineEnd: lineEnd)
+            {
+              return result
             }
-            i += 1
           }
-          return false
         }
-        return !link.isAutolink
+
+        // If a paragraph started with link reference definitions (which cmark
+        // strips without advancing `start_line`), check the exact relative column
+        // on subsequent lines within the enclosing block only.
+        if let blockRange = leafBlock?.range, blockRange.upperBound.line > line {
+          let blockOffset = blockRange.lowerBound.column - 1
+          let relOffset = (linkRange.lowerBound.column - 1) - blockOffset
+          if relOffset > 0 {
+            for candLine in (line + 1)...min(blockRange.upperBound.line, lineStarts.count) {
+              if let contentStart = strippedContentStart(at: candLine, quoteDepth: qDepth) {
+                let candLinkByte = contentStart + relOffset
+                if let result = isUnescapedAtBeforeBracket(
+                  at: candLinkByte, floorBound: contentStart, lineEnd: lineEnds[candLine - 1])
+                {
+                  return result
+                }
+              }
+            }
+          }
+        }
+
+        return false
       }
     }
 
@@ -2494,10 +2661,11 @@ extension MarkdownRenderer {
     depth: Int = 0
   ) -> String {
     if stringIsEmpty(markdown) { return "" }
-    let normalized = stringReplace(stringReplace(markdown, "\r\n", "\n"), "\r", "\n")
+    let normalized = normalizeLineEndings(markdown)
     let lines = stringSplit(normalized, separator: "\n")
 
     var remainingTableCells = maxClientTableCells
+    var remainingTableParseBytes = maxClientTableBytes
     var remainingTableBytes = maxClientTableBytes
 
     var nodes: [ClientBlock] = [
@@ -2569,8 +2737,10 @@ extension MarkdownRenderer {
             nodes[parentIdx].endsWithBlank = true
           }
         }
-      case .table(_, _, _, let usedCells, _):
+      case .table(_, _, _, let usedCells, let bufferedBytes):
         remainingTableCells = remainingTableCells > usedCells ? (remainingTableCells - usedCells) : 0
+        remainingTableParseBytes =
+          remainingTableParseBytes > bufferedBytes ? (remainingTableParseBytes - bufferedBytes) : 0
       default:
         break
       }
@@ -2776,8 +2946,8 @@ extension MarkdownRenderer {
             clearEndsWithBlankOnOpenChain()
             continue
           }
-          if nextBytes > remainingTableBytes {
-            remainingTableBytes = 0
+          if nextBytes > remainingTableParseBytes {
+            remainingTableParseBytes = 0
             nodes[tipIdx].kind = .paragraph
             nodes[tipIdx].lines.append(stripLeadingSpacesAndTabs(remaining))
             clearEndsWithBlankOnOpenChain()
@@ -2812,7 +2982,7 @@ extension MarkdownRenderer {
 
       // GFM table header + separator upgrade (when single-line open paragraph is followed by delimiter row).
       if allContainersMatched && tipIsPara && nodes[tipIdx].lines.count == 1
-        && remainingTableCells > 0 && remainingTableBytes > 0
+        && remainingTableCells > 0 && remainingTableParseBytes > 0
       {
         let peek = cursor.peekIndent()
         if peek.indent < 4 {
@@ -2828,8 +2998,8 @@ extension MarkdownRenderer {
             let headerBytes = headerLine.utf8.count + colCount * 16 + 64
             if colCount > remainingTableCells {
               remainingTableCells = 0
-            } else if headerBytes > remainingTableBytes {
-              remainingTableBytes = 0
+            } else if headerBytes > remainingTableParseBytes {
+              remainingTableParseBytes = 0
             } else {
               nodes[tipIdx].kind = .table(
                 alignments: alignments,
@@ -3739,20 +3909,30 @@ extension MarkdownRenderer {
       var c = 0
       while c < columnCount {
         if c > 0 && bodyRows[r][c].rawEmpty {
-          bodyRows[r][c].colspan = 0
           var prev = c - 1
+          var ownerCol = -1
           while prev >= 0 {
-            if bodyRows[r][prev].colspan > 0 {
-              bodyRows[r][prev].colspan += 1
+            if bodyRows[r][prev].colspan > 0 && bodyRows[r][prev].rowspan > 0 {
+              ownerCol = prev
+              break
+            }
+            if bodyRows[r][prev].rowspan == 0 {
               break
             }
             prev -= 1
+          }
+          if ownerCol >= 0 {
+            bodyRows[r][c].colspan = 0
+            bodyRows[r][ownerCol].colspan += 1
           }
         }
         if bodyRows[r][c].colspan > 0 && stringEquals(bodyRows[r][c].text, "^") && r > 0 {
           var up = r - 1
           var ownerRow = -1
           while up >= 0 {
+            if bodyRows[up][c].colspan == 0 {
+              break
+            }
             if bodyRows[up][c].rowspan > 0 {
               ownerRow = up
               break
@@ -4082,16 +4262,8 @@ extension MarkdownRenderer {
         guard closedAngle else {
           return .invalid(exhaustedOrNoCloseParen: !sawCloseParen)
         }
-        var trimmedStart = destStart
-        var trimmedEnd = pos
-        while trimmedStart < trimmedEnd && (bytes[trimmedStart] == 32 || bytes[trimmedStart] == 9) {
-          trimmedStart += 1
-        }
-        while trimmedEnd > trimmedStart && (bytes[trimmedEnd - 1] == 32 || bytes[trimmedEnd - 1] == 9) {
-          trimmedEnd -= 1
-        }
         decodedDestination = normalizeDestination(
-          unescapeMarkdownDestination(bytes[trimmedStart..<trimmedEnd]))
+          unescapeMarkdownDestination(bytes[destStart..<pos]))
         pos += 1 // consume '>'
       } else {
         let destStart = pos
@@ -5747,7 +5919,7 @@ extension MarkdownRenderer {
       return String(decoding: finalOut, as: UTF8.self)
     }
 
-    private static func escapeClientHTML(_ string: String) -> String {
+    fileprivate static func escapeClientHTML(_ string: String) -> String {
       let bytes = Array(string.utf8)
       var out: [UInt8] = []
       out.reserveCapacity(bytes.count)
@@ -5764,11 +5936,19 @@ extension MarkdownRenderer {
       return String(decoding: out, as: UTF8.self)
     }
 
-    private static func escapeClientAttr(_ string: String) -> String {
-      var s = stringReplace(string, "&", "&amp;")
-      s = stringReplace(s, "\"", "&quot;")
-      s = stringReplace(s, "'", "&#39;")
-      return s
+    fileprivate static func escapeClientAttr(_ string: String) -> String {
+      let bytes = Array(string.utf8)
+      var out: [UInt8] = []
+      out.reserveCapacity(bytes.count)
+      for b in bytes {
+        switch b {
+        case 38: out.append(contentsOf: [38, 97, 109, 112, 59])       // &amp;
+        case 34: out.append(contentsOf: [38, 113, 117, 111, 116, 59]) // &quot;
+        case 39: out.append(contentsOf: [38, 35, 51, 57, 59])         // &#39;
+        default: out.append(b)
+        }
+      }
+      return String(decoding: out, as: UTF8.self)
     }
   }
 
@@ -5779,13 +5959,12 @@ extension MarkdownRenderer {
     let imagePolicy: MarkdownRenderer.ImagePolicy
     let sourceIndex: MarkdownRenderer.ServerSourceIndex
     var codeBlock: ((String, String) -> String)?
-    private var skipPrefix: String?
     private var linkDepth = 0
     private var listTightStack: [Bool] = []
     private var pendingListItemCheckbox: Checkbox?
 
     init(
-      imagePolicy: MarkdownRenderer.ImagePolicy = .allowRemoteNoReferrer,
+      imagePolicy: MarkdownRenderer.ImagePolicy = .sameOriginOnly,
       sourceIndex: MarkdownRenderer.ServerSourceIndex
     ) {
       self.imagePolicy = imagePolicy
@@ -5804,15 +5983,6 @@ extension MarkdownRenderer {
       }
     }
 
-    private mutating func emitTextString(_ raw: String) {
-      var s = raw
-      if let prefix = skipPrefix, s.hasPrefix(prefix) {
-        s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        skipPrefix = nil
-      }
-      html += escapeHTML(s)
-    }
-
     private mutating func visitInlineChildren(_ children: [any Markup]) {
       var idx = 0
       while idx < children.count {
@@ -5822,8 +5992,8 @@ extension MarkdownRenderer {
           sourceIndex.isUnescapedTrailingAt(text, before: link)
         {
           let prefix = String(decoding: text.string.utf8.dropLast(), as: UTF8.self)
-          if !prefix.isEmpty || skipPrefix != nil {
-            emitTextString(prefix)
+          if !prefix.isEmpty {
+            html += escapeHTML(prefix)
           }
           renderInlineVideo(link)
           idx += 2
@@ -5896,7 +6066,7 @@ extension MarkdownRenderer {
     }
 
     mutating func visitText(_ text: Text) {
-      emitTextString(text.string)
+      html += escapeHTML(text.string)
     }
 
     mutating func visitStrong(_ strong: Strong) {
@@ -6180,16 +6350,66 @@ extension MarkdownRenderer {
       html += "</li>\n"
     }
 
+    private mutating func visitAlertFirstParagraph(_ paragraph: Paragraph, markerByteCount: Int) {
+      let children = Array(paragraph.children)
+      guard let firstText = children.first as? Text else { return }
+      let textBytes = Array(firstText.string.utf8)
+      var remainderStart = min(markerByteCount, textBytes.count)
+      while remainderStart < textBytes.count
+        && (textBytes[remainderStart] == 0x20 || textBytes[remainderStart] == 0x09)
+      {
+        remainderStart += 1
+      }
+      if remainderStart < textBytes.count {
+        let remainder = String(decoding: textBytes[remainderStart...], as: UTF8.self)
+        html += "<p>"
+        if children.count >= 2,
+          let link = children[1] as? Link,
+          sourceIndex.isUnescapedTrailingAt(firstText, before: link)
+        {
+          let prefix = String(decoding: textBytes[remainderStart..<(textBytes.count - 1)], as: UTF8.self)
+          if !prefix.isEmpty {
+            html += escapeHTML(prefix)
+          }
+          renderInlineVideo(link)
+          if children.count > 2 {
+            visitInlineChildren(Array(children[2...]))
+          }
+        } else {
+          html += escapeHTML(remainder)
+          if children.count > 1 {
+            visitInlineChildren(Array(children[1...]))
+          }
+        }
+        html += "</p>\n"
+        return
+      }
+
+      var startIdx = 1
+      if startIdx < children.count
+        && (children[startIdx] is SoftBreak || children[startIdx] is LineBreak)
+      {
+        startIdx += 1
+      }
+      guard startIdx < children.count else { return }
+      html += "<p>"
+      visitInlineChildren(Array(children[startIdx...]))
+      html += "</p>\n"
+    }
+
     mutating func visitBlockQuote(_ blockQuote: BlockQuote) {
       var alertClass: String?
       var icon: String?
-      var markerToRemove: String?
+      var markerByteCount = 0
 
-      // Peek into first paragraph and text node to detect GFM markers
+      // Peek into first paragraph and raw source bytes to detect unescaped GFM alert markers
+      // occupying their own line or followed by horizontal whitespace.
       if let firstParagraph = blockQuote.child(at: 0) as? Paragraph,
-        let firstText = firstParagraph.child(at: 0) as? Text
+        let firstText = firstParagraph.child(at: 0) as? Text,
+        let textRange = firstText.range,
+        let rawBytes = sourceIndex.slice(textRange)
       {
-        let text = firstText.string
+        let textBytes = Array(firstText.string.utf8)
         let types: [(marker: String, className: String, icon: String)] = [
           ("[!TIP]", "markdown-alert-tip", "💡"),
           ("[!NOTE]", "markdown-alert-note", "ℹ️"),
@@ -6198,23 +6418,59 @@ extension MarkdownRenderer {
           ("[!CAUTION]", "markdown-alert-caution", "🛑"),
         ]
         for t in types {
-          if text.hasPrefix(t.marker) {
+          let markerBytes = Array(t.marker.utf8)
+          let mLen = markerBytes.count
+          guard rawBytes.count >= mLen, textBytes.count >= mLen else { continue }
+          var matchesRaw = true
+          for i in 0..<mLen where rawBytes[i] != markerBytes[i] {
+            matchesRaw = false
+            break
+          }
+          guard matchesRaw else { continue }
+          var matchesText = true
+          for i in 0..<mLen where textBytes[i] != markerBytes[i] {
+            matchesText = false
+            break
+          }
+          guard matchesText else { continue }
+          let validBoundary: Bool
+          if textBytes.count == mLen {
+            if firstParagraph.childCount == 1 {
+              validBoundary = true
+            } else {
+              let nextChild = firstParagraph.child(at: 1)
+              validBoundary = (nextChild is SoftBreak) || (nextChild is LineBreak)
+            }
+          } else {
+            let nextByte = textBytes[mLen]
+            validBoundary = nextByte == 0x20 || nextByte == 0x09
+          }
+          if validBoundary {
             alertClass = t.className
             icon = t.icon
-            markerToRemove = t.marker
+            markerByteCount = mLen
             break
           }
         }
       }
 
-      if let alertClass = alertClass, let icon = icon, let marker = markerToRemove {
+      if let alertClass = alertClass, let icon = icon, markerByteCount > 0,
+        let firstParagraph = blockQuote.child(at: 0) as? Paragraph
+      {
         html += "<blockquote class=\"markdown-alert \(alertClass)\">\n"
         html += "<span class=\"markdown-alert-icon\">\(icon)</span>\n"
-        skipPrefix = marker
-      } else {
-        html += "<blockquote>\n"
+        visitAlertFirstParagraph(firstParagraph, markerByteCount: markerByteCount)
+        let children = Array(blockQuote.children)
+        if children.count > 1 {
+          for idx in 1..<children.count {
+            visit(children[idx])
+          }
+        }
+        html += "</blockquote>\n"
+        return
       }
 
+      html += "<blockquote>\n"
       descendInto(blockQuote)
       html += "</blockquote>\n"
     }
@@ -6315,19 +6571,11 @@ extension MarkdownRenderer {
     // MARK: - HTMLContent Escaping
 
     private func escapeHTML(_ string: String) -> String {
-      string
-        .replacingOccurrences(of: "&", with: "&amp;")
-        .replacingOccurrences(of: "<", with: "&lt;")
-        .replacingOccurrences(of: ">", with: "&gt;")
-        .replacingOccurrences(of: "\"", with: "&quot;")
-        .replacingOccurrences(of: "'", with: "&#39;")
+      MarkdownRenderer.escapeClientHTML(string)
     }
 
     private func escapeAttribute(_ string: String) -> String {
-      string
-        .replacingOccurrences(of: "&", with: "&amp;")
-        .replacingOccurrences(of: "\"", with: "&quot;")
-        .replacingOccurrences(of: "'", with: "&#39;")
+      MarkdownRenderer.escapeClientAttr(string)
     }
   }
 #endif
