@@ -2510,6 +2510,34 @@ extension MarkdownRenderer {
     case right
   }
 
+  private enum ClientAlertKind {
+    case tip
+    case note
+    case important
+    case warning
+    case caution
+
+    var className: String {
+      switch self {
+      case .tip: return "markdown-alert-tip"
+      case .note: return "markdown-alert-note"
+      case .important: return "markdown-alert-important"
+      case .warning: return "markdown-alert-warning"
+      case .caution: return "markdown-alert-caution"
+      }
+    }
+
+    var icon: String {
+      switch self {
+      case .tip: return "\u{1F4A1}"
+      case .note: return "\u{2139}\u{FE0F}"
+      case .important: return "\u{1F4E2}"
+      case .warning: return "\u{26A0}\u{FE0F}"
+      case .caution: return "\u{1F6D1}"
+      }
+    }
+  }
+
   private enum ClientBlockKind {
     case document
     case blockquote
@@ -2519,6 +2547,7 @@ extension MarkdownRenderer {
     case heading(level: Int, isSetext: Bool)
     case fencedCode(fenceByte: UInt8, fenceLength: Int, fenceIndent: Int, info: String)
     case indentedCode
+    case htmlBlock(kind: HTMLBlockKind)
     case thematicBreak
     case table(
       alignments: [ClientTableAlignment],
@@ -2873,6 +2902,27 @@ extension MarkdownRenderer {
             nodes[nodeIdx].lines.append(cursor.remainingString())
             lineConsumed = true
           }
+        case .htmlBlock(let htmlKind):
+          switch htmlKind {
+          case .type6, .type7:
+            if !cursor.isRestBlank() {
+              nodes[nodeIdx].lines.append(cursor.remainingString())
+              nodes[nodeIdx].endsWithBlank = false
+              lineConsumed = true
+            }
+          case .type1, .type2, .type3, .type4, .type5:
+            let isBlankLine = cursor.isRestBlank()
+            nodes[nodeIdx].lines.append(cursor.remainingString())
+            nodes[nodeIdx].endsWithBlank = isBlankLine
+            let peek = cursor.peekIndent()
+            if !isBlankLine
+              && htmlBlockClosesOnLine(
+                htmlKind, in: cursor.bytes, from: peek.nextPos, to: cursor.bytes.count)
+            {
+              closeAfter(chainPos - 1)
+            }
+            lineConsumed = true
+          }
         case .table, .paragraph:
           break
         }
@@ -2912,6 +2962,11 @@ extension MarkdownRenderer {
           if leadByte == 0x3E || isThematicBreakBytes(cursor.bytes, from: peek.nextPos) {
             isInterrupt = true
           } else if let _ = parseOpeningFenceBytes(cursor.bytes, indent: peek.indent, from: peek.nextPos) {
+            isInterrupt = true
+          } else if leadByte == 0x3C,
+            let _ = detectHTMLBlockStart(
+              in: cursor.bytes, from: peek.nextPos, to: cursor.bytes.count, inParagraph: false)
+          {
             isInterrupt = true
           } else if let _ = parseATXHeadingBytes(cursor.bytes, from: peek.nextPos) {
             isInterrupt = true
@@ -3080,7 +3135,29 @@ extension MarkdownRenderer {
           break
         }
 
-        // 4. Thematic break (`---`, `***`, `___`) takes precedence over list items.
+        // 4. CommonMark §4.6 HTML block (types 1–6 interrupt paragraphs; type 7 does not).
+        if b == 0x3C,
+          let htmlKind = detectHTMLBlockStart(
+            in: cursor.bytes,
+            from: peek.nextPos,
+            to: cursor.bytes.count,
+            inParagraph: !closedUnmatched && allContainersMatched && tipIsPara
+          )
+        {
+          ensureUnmatchedClosed()
+          closeOpenListsAtTip()
+          let closesOnOpeningLine = htmlBlockClosesOnLine(
+            htmlKind, in: cursor.bytes, from: peek.nextPos, to: cursor.bytes.count)
+          _ = appendChild(
+            kind: .htmlBlock(kind: htmlKind),
+            lines: [cursor.remainingString()],
+            keepOpen: !closesOnOpeningLine
+          )
+          handledLine = true
+          break
+        }
+
+        // 5. Thematic break (`---`, `***`, `___`) takes precedence over list items.
         if (b == 0x2D || b == 0x2A || b == 0x5F) && isThematicBreakBytes(cursor.bytes, from: peek.nextPos) {
           ensureUnmatchedClosed()
           closeOpenListsAtTip()
@@ -3089,7 +3166,7 @@ extension MarkdownRenderer {
           break
         }
 
-        // 5. List item (`-`, `*`, `+`, or `1-9 digits + '.' / ')'`)
+        // 6. List item (`-`, `*`, `+`, or `1-9 digits + '.' / ')'`)
         if currentContainerDepth() < maxClientDepth,
           let listMarker = parseClientListMarker(
             cursor: cursor,
@@ -3199,6 +3276,69 @@ extension MarkdownRenderer {
           renderNode(childIdx, inTightList: false, pendingCheckbox: .none)
         }
       case .blockquote:
+        if let firstChildIdx = node.children.first,
+          isParagraph(firstChildIdx),
+          let firstLine = nodes[firstChildIdx].lines.first
+        {
+          let firstLineBytes = Array(firstLine.utf8)
+          let paraLines = nodes[firstChildIdx].lines
+          if let alert = matchClientGFMAlert(
+            in: firstLineBytes, hasFollowingLines: paraLines.count > 1)
+          {
+            chunks.append("<blockquote class=\"markdown-alert ")
+            chunks.append(alert.kind.className)
+            chunks.append("\">\n<span class=\"markdown-alert-icon\">")
+            chunks.append(alert.kind.icon)
+            chunks.append("</span>\n")
+
+            var remainderStart = alert.markerLength
+            while remainderStart < firstLineBytes.count
+              && (firstLineBytes[remainderStart] == 0x20 || firstLineBytes[remainderStart] == 0x09)
+            {
+              remainderStart += 1
+            }
+            if remainderStart == firstLineBytes.count - 1
+              && firstLineBytes[remainderStart] == 0x5C
+              && paraLines.count > 1
+            {
+              remainderStart = firstLineBytes.count
+            }
+
+            var alertParaLines: [String] = []
+            if remainderStart < firstLineBytes.count {
+              alertParaLines.append(
+                String(decoding: firstLineBytes[remainderStart..<firstLineBytes.count], as: UTF8.self)
+              )
+            }
+            if paraLines.count > 1 {
+              var lp = 1
+              while lp < paraLines.count {
+                alertParaLines.append(paraLines[lp])
+                lp += 1
+              }
+            }
+            if !alertParaLines.isEmpty {
+              let joined = joinParagraphLines(alertParaLines)
+              chunks.append(
+                renderClientInlines(
+                  joined,
+                  imagePolicy: imagePolicy,
+                  allowStandaloneFigure: false,
+                  checkboxPrefix: .none,
+                  wrapInParagraph: true
+                )
+              )
+            }
+
+            var childPos = 1
+            while childPos < node.children.count {
+              renderNode(node.children[childPos], inTightList: false, pendingCheckbox: .none)
+              childPos += 1
+            }
+            chunks.append("</blockquote>\n")
+            return
+          }
+        }
         chunks.append("<blockquote>\n")
         for childIdx in node.children {
           renderNode(childIdx, inTightList: false, pendingCheckbox: .none)
@@ -3300,11 +3440,17 @@ extension MarkdownRenderer {
       case .fencedCode(_, _, _, let info):
         let code = stringJoin(node.lines, separator: "\n")
         let lang = stringIsEmpty(info) ? "plaintext" : info
-        chunks.append("<pre><code class=\"language-")
-        chunks.append(escapeClientAttr(lang))
-        chunks.append("\">")
-        chunks.append(escapeClientHTML(code))
-        chunks.append("</code></pre>\n")
+        if stringEquals(lang, "mermaid") {
+          chunks.append("<pre class=\"mermaid\">")
+          chunks.append(escapeClientHTML(code))
+          chunks.append("</pre>\n")
+        } else {
+          chunks.append("<pre><code class=\"language-")
+          chunks.append(escapeClientAttr(lang))
+          chunks.append("\">")
+          chunks.append(escapeClientHTML(code))
+          chunks.append("</code></pre>\n")
+        }
       case .indentedCode:
         var startLine = 0
         var endLine = node.lines.count
@@ -3315,6 +3461,12 @@ extension MarkdownRenderer {
         chunks.append("<pre><code class=\"language-plaintext\">")
         chunks.append(escapeClientHTML(code))
         chunks.append("</code></pre>\n")
+      case .htmlBlock:
+        let raw = stringJoin(node.lines, separator: "\n")
+        let trimmed = stringTrim(raw)
+        chunks.append("<p>")
+        chunks.append(escapeClientHTML(trimmed))
+        chunks.append("</p>\n")
       case .thematicBreak:
         chunks.append("<hr>\n")
       case .table(let alignments, let rawHeaderCells, let rawBodyRows, _, _):
@@ -3343,6 +3495,71 @@ extension MarkdownRenderer {
 
     renderNode(0, inTightList: false, pendingCheckbox: .none)
     return stringTrim(stringJoin(chunks, separator: ""))
+  }
+
+  private static func matchesExactASCIIPrefix(
+    in bytes: [UInt8],
+    expected: StaticString
+  ) -> Int? {
+    return expected.withUTF8Buffer { (buf) -> Int? in
+      let len = buf.count
+      guard bytes.count >= len else { return nil }
+      var k = 0
+      while k < len {
+        if bytes[k] != buf[k] { return nil }
+        k += 1
+      }
+      return len
+    }
+  }
+
+  /// Detects a GFM alert marker (`[!TIP]`, `[!NOTE]`, `[!IMPORTANT]`, `[!WARNING]`,
+  /// `[!CAUTION]`) at the start of a blockquote's first paragraph line using raw
+  /// UTF-8 byte comparison (rejecting escaped/entity markers and requiring EOL or
+  /// ASCII horizontal whitespace immediately after `]`).
+  private static func matchClientGFMAlert(
+    in lineBytes: [UInt8],
+    hasFollowingLines: Bool
+  ) -> (kind: ClientAlertKind, markerLength: Int)? {
+    guard lineBytes.count >= 6, lineBytes[0] == 0x5B /* '[' */, lineBytes[1] == 0x21 /* '!' */ else {
+      return nil
+    }
+    let matchedKind: ClientAlertKind
+    let mLen: Int
+    if let len = matchesExactASCIIPrefix(in: lineBytes, expected: "[!TIP]") {
+      matchedKind = .tip
+      mLen = len
+    } else if let len = matchesExactASCIIPrefix(in: lineBytes, expected: "[!NOTE]") {
+      matchedKind = .note
+      mLen = len
+    } else if let len = matchesExactASCIIPrefix(in: lineBytes, expected: "[!IMPORTANT]") {
+      matchedKind = .important
+      mLen = len
+    } else if let len = matchesExactASCIIPrefix(in: lineBytes, expected: "[!WARNING]") {
+      matchedKind = .warning
+      mLen = len
+    } else if let len = matchesExactASCIIPrefix(in: lineBytes, expected: "[!CAUTION]") {
+      matchedKind = .caution
+      mLen = len
+    } else {
+      return nil
+    }
+
+    let validBoundary: Bool
+    if mLen == lineBytes.count {
+      validBoundary = true
+    } else {
+      let nextByte = lineBytes[mLen]
+      if nextByte == 0x20 || nextByte == 0x09 {
+        validBoundary = true
+      } else if nextByte == 0x5C && mLen + 1 == lineBytes.count && hasFollowingLines {
+        validBoundary = true
+      } else {
+        validBoundary = false
+      }
+    }
+    guard validBoundary else { return nil }
+    return (matchedKind, mLen)
   }
 
   private static func isBlankLineString(_ s: String) -> Bool {
@@ -3926,17 +4143,16 @@ extension MarkdownRenderer {
     var bodyRows = rawBodyRows
     var r = 0
     while r < bodyRows.count {
+      // Pass 1: resolve all horizontal `||` (`rawEmpty`) merges across the row first
+      // so every cell's final `colspan` is known before vertical `^` matching.
       var c = 0
       while c < columnCount {
         if c > 0 && bodyRows[r][c].rawEmpty {
           var prev = c - 1
           var ownerCol = -1
           while prev >= 0 {
-            if bodyRows[r][prev].colspan > 0 && bodyRows[r][prev].rowspan > 0 {
+            if bodyRows[r][prev].colspan > 0 {
               ownerCol = prev
-              break
-            }
-            if bodyRows[r][prev].rowspan == 0 {
               break
             }
             prev -= 1
@@ -3946,26 +4162,53 @@ extension MarkdownRenderer {
             bodyRows[r][ownerCol].colspan += 1
           }
         }
-        if bodyRows[r][c].colspan > 0 && stringEquals(bodyRows[r][c].text, "^") && r > 0 {
-          var up = r - 1
-          var ownerRow = -1
-          while up >= 0 {
-            if bodyRows[up][c].colspan == 0 {
-              break
-            }
-            if bodyRows[up][c].rowspan > 0 {
-              ownerRow = up
-              break
-            }
-            up -= 1
-          }
-          if ownerRow >= 0 {
-            bodyRows[ownerRow][c].rowspan += 1
-            bodyRows[r][c].rowspan = 0
-            bodyRows[r][c].text = ""
-          }
-        }
         c += 1
+      }
+
+      // Pass 2: resolve vertical `^` rowspans only when the owning cell above has the
+      // same `colspan` and none of the spanned continuation columns is already occupied
+      // by a `rowspan == 0` cell from above.
+      if r > 0 {
+        c = 0
+        while c < columnCount {
+          let span = bodyRows[r][c].colspan
+          if span > 0 && stringEquals(bodyRows[r][c].text, "^") {
+            var up = r - 1
+            var ownerRow = -1
+            while up >= 0 {
+              if bodyRows[up][c].colspan == 0 {
+                break
+              }
+              if bodyRows[up][c].rowspan > 0 {
+                ownerRow = up
+                break
+              }
+              up -= 1
+            }
+            if ownerRow >= 0 && bodyRows[ownerRow][c].colspan == span {
+              var continuationClear = true
+              var k = c + 1
+              while k < c + span && k < columnCount {
+                var checkRow = ownerRow
+                while checkRow <= r {
+                  if bodyRows[checkRow][k].rowspan == 0 {
+                    continuationClear = false
+                    break
+                  }
+                  checkRow += 1
+                }
+                if !continuationClear { break }
+                k += 1
+              }
+              if continuationClear {
+                bodyRows[ownerRow][c].rowspan += 1
+                bodyRows[r][c].rowspan = 0
+                bodyRows[r][c].text = ""
+              }
+            }
+          }
+          c += 1
+        }
       }
       r += 1
     }
@@ -5467,8 +5710,9 @@ extension MarkdownRenderer {
       func resolveEmphasis(from startIdx: Int) {
         guard startIdx < delims.count else { return }
         delims[startIdx].prev = -1
-        // Indexed by (isStar ? 6 : 0) + (closer.origCount % 3) * 2 + (closer.canOpen ? 1 : 0).
-        var openersBottom = [Int](repeating: startIdx - 1, count: 12)
+        // Indexed by delimGroup * 6 + (closer.origCount % 3) * 2 + (closer.canOpen ? 1 : 0),
+        // where delimGroup is 0 for `_`, 1 for `*`, and 2 for `~`.
+        var openersBottom = [Int](repeating: startIdx - 1, count: 18)
 
         func unlink(_ idx: Int) {
           let p = delims[idx].prev
@@ -5490,7 +5734,15 @@ extension MarkdownRenderer {
           let cOrig = delims[closer].origCount
           let cCanOpen = delims[closer].canOpen
           let cMod3 = cOrig % 3
-          let bottomSlot = (cByte == 42 ? 6 : 0) + cMod3 * 2 + (cCanOpen ? 1 : 0)
+          let delimGroup: Int
+          if cByte == 42 {
+            delimGroup = 1
+          } else if cByte == 126 {
+            delimGroup = 2
+          } else {
+            delimGroup = 0
+          }
+          let bottomSlot = delimGroup * 6 + cMod3 * 2 + (cCanOpen ? 1 : 0)
 
           while delims[closer].count > 0 {
             let bottom = openersBottom[bottomSlot]
@@ -5519,6 +5771,32 @@ extension MarkdownRenderer {
               if !cCanOpen {
                 unlink(closer)
               }
+              closer = nextCloser
+              break
+            }
+
+            if cByte == 126 /* '~' */ {
+              if delims[matchedOpener].count == delims[closer].count {
+                delims[matchedOpener].count = 0
+                delims[closer].count = 0
+                delims[matchedOpener].openAfter.append(3)
+                delims[closer].closeBefore.append(3)
+              }
+
+              // Deactivate every delimiter strictly between opener and closer to prevent cross-nesting.
+              var mid = delims[matchedOpener].next
+              while mid != -1 && mid != closer {
+                let nextMid = delims[mid].next
+                delims[mid].prev = -1
+                delims[mid].next = -1
+                mid = nextMid
+              }
+              delims[matchedOpener].next = closer
+              delims[closer].prev = matchedOpener
+
+              let nextCloser = delims[closer].next
+              unlink(matchedOpener)
+              unlink(closer)
               closer = nextCloser
               break
             }
@@ -5620,7 +5898,11 @@ extension MarkdownRenderer {
           case .delim(let delimIdx):
             let d = delims[delimIdx]
             for tag in d.closeBefore {
-              out.append(contentsOf: (tag == 2 ? "</strong>" : "</em>").utf8)
+              if tag == 3 {
+                out.append(contentsOf: "</del>".utf8)
+              } else {
+                out.append(contentsOf: (tag == 2 ? "</strong>" : "</em>").utf8)
+              }
             }
             var remaining = d.count
             while remaining > 0 {
@@ -5629,7 +5911,12 @@ extension MarkdownRenderer {
             }
             var openIdx = d.openAfter.count - 1
             while openIdx >= 0 {
-              out.append(contentsOf: (d.openAfter[openIdx] == 2 ? "<strong>" : "<em>").utf8)
+              let openTag = d.openAfter[openIdx]
+              if openTag == 3 {
+                out.append(contentsOf: "<del>".utf8)
+              } else {
+                out.append(contentsOf: (openTag == 2 ? "<strong>" : "<em>").utf8)
+              }
               openIdx -= 1
             }
           }
@@ -5659,10 +5946,22 @@ extension MarkdownRenderer {
             out.append(contentsOf: caption.utf8)
           case .delim(let delimIdx):
             let d = delims[delimIdx]
+            for tag in d.closeBefore {
+              if tag == 3 {
+                out.append(126)
+              }
+            }
             var remaining = d.count
             while remaining > 0 {
               out.append(d.byte)
               remaining -= 1
+            }
+            var openIdx = d.openAfter.count - 1
+            while openIdx >= 0 {
+              if d.openAfter[openIdx] == 3 {
+                out.append(126)
+              }
+              openIdx -= 1
             }
           }
           pIdx += 1
@@ -5849,12 +6148,13 @@ extension MarkdownRenderer {
           i += 1
           continue
         }
-        if byte == 42 || byte == 95 {
+        if byte == 42 || byte == 95 || byte == 126 {
           var runEnd = i + 1
           while runEnd < bytes.count, bytes[runEnd] == byte { runEnd += 1 }
           let runLen = runEnd - i
           let runFlank = flanking(i, runLen)
-          if !runFlank.opens && !runFlank.closes {
+          let invalidTildeRun = (byte == 126 && runLen > 2)
+          if invalidTildeRun || (!runFlank.opens && !runFlank.closes) {
             pieces.append(.text(i, runEnd))
           } else {
             let delimIndex = delims.count
@@ -5885,7 +6185,7 @@ extension MarkdownRenderer {
         i += 1
         while i < bytes.count {
           let b = bytes[i]
-          if b == 92 || b == 96 || b == 91 || b == 93 || b == 38 || b == 42 || b == 95 || b == 10 {
+          if b == 92 || b == 96 || b == 91 || b == 93 || b == 38 || b == 42 || b == 95 || b == 126 || b == 10 {
             break
           }
           if (b == 33 || b == 64) && i + 1 < bytes.count && bytes[i + 1] == 91 {

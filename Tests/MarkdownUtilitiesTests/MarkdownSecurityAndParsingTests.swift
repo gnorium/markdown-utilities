@@ -124,8 +124,8 @@ final class MarkdownSecurityAndParsingTests: XCTestCase {
       "<div class=\"markdown-table-scroll\"><table><thead><tr><th>H1</th><th>H2</th><th>H3</th></tr></thead><tbody><tr><td colspan=\"2\">A</td><td>C</td></tr><tr><td>D</td><td>^</td><td>F</td></tr></tbody></table></div>"
     )
 
-    // Case 2: `||` immediately after a `^` rowspan continuation cell must not merge into
-    // the unemitted `^` cell and drop both cells.
+    // Case 2: `^ ||` spans 2 columns below a 1-column `A`, so mismatched widths must
+    // refuse to rowspan-merge rather than drop columns or corrupt the 3-column grid.
     let colspanAfterCaret = """
       | H1 | H2 | H3 |
       | --- | --- | --- |
@@ -135,7 +135,7 @@ final class MarkdownSecurityAndParsingTests: XCTestCase {
     let html2 = MarkdownRenderer.renderClient(colspanAfterCaret)
     XCTAssertEqual(
       html2,
-      "<div class=\"markdown-table-scroll\"><table><thead><tr><th>H1</th><th>H2</th><th>H3</th></tr></thead><tbody><tr><td rowspan=\"2\">A</td><td>B</td><td>C</td></tr><tr><td></td><td>D</td></tr></tbody></table></div>"
+      "<div class=\"markdown-table-scroll\"><table><thead><tr><th>H1</th><th>H2</th><th>H3</th></tr></thead><tbody><tr><td>A</td><td>B</td><td>C</td></tr><tr><td colspan=\"2\">^</td><td>D</td></tr></tbody></table></div>"
     )
 
     // Case 3: 3-row table where a middle `||` blocks `^` from leapfrogging to row 0.
@@ -150,7 +150,8 @@ final class MarkdownSecurityAndParsingTests: XCTestCase {
     XCTAssertFalse(html3.contains("rowspan=\"2\">Y"), html3)
     XCTAssertTrue(html3.contains("<tr><td>D</td><td>^</td><td>F</td></tr>"), html3)
 
-    // Case 4: 3-column row where middle `^` blocks `||` from leapfrogging to column 0.
+    // Case 4: 3-column row where middle `^ ||` has mismatched width below `B`:
+    // `||` merges into `^` (never leapfrogging to `X`) and refuses to rowspan-merge into `B`.
     let blockedLeapfrogCol = """
       | H1 | H2 | H3 |
       | --- | --- | --- |
@@ -159,7 +160,7 @@ final class MarkdownSecurityAndParsingTests: XCTestCase {
       """
     let html4 = MarkdownRenderer.renderClient(blockedLeapfrogCol)
     XCTAssertFalse(html4.contains("colspan=\"2\">X"), html4)
-    XCTAssertTrue(html4.contains("<tr><td>X</td><td></td></tr>"), html4)
+    XCTAssertTrue(html4.contains("<tr><td>X</td><td colspan=\"2\">^</td></tr>"), html4)
   }
 
   // MARK: - Client multi-table cumulative Phase 1/2 memory byte budget
