@@ -2919,8 +2919,8 @@ extension MarkdownRenderer {
             isInterrupt = true
           }
         }
-        if !isInterrupt && stringContains(remaining, "|"),
-          let rowCells = splitClientTableRowWithRaw(remaining),
+        if !isInterrupt,
+          let rowCells = splitClientTableRowWithRaw(remaining, requirePipe: false),
           case .table(let alignments, let headerCells, var bodyRows, let usedCells, let bufferedBytes) =
             nodes[tipIdx].kind
         {
@@ -3771,7 +3771,27 @@ extension MarkdownRenderer {
     return (text, nil)
   }
 
-  private static func splitClientTableRowWithRaw(_ line: String) -> [ClientTableCellData]? {
+  /// Unescapes table-level `\|` sequences once before inline parsing, matching
+  /// cmark's `unescape_pipes` so code spans like `` `a\|b` `` render `<code>a|b</code>`.
+  private static func unescapeClientTablePipes(_ slice: ArraySlice<UInt8>) -> String {
+    var out: [UInt8] = []
+    out.reserveCapacity(slice.count)
+    var i = slice.startIndex
+    let end = slice.endIndex
+    while i < end {
+      if slice[i] == 92 && i + 1 < end && slice[i + 1] == 124 {
+        i += 1
+      }
+      out.append(slice[i])
+      i += 1
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  private static func splitClientTableRowWithRaw(
+    _ line: String,
+    requirePipe: Bool = true
+  ) -> [ClientTableCellData]? {
     let bytes = Array(stringTrim(line).utf8)
     guard !bytes.isEmpty else { return nil }
     var start = 0
@@ -3824,15 +3844,15 @@ extension MarkdownRenderer {
       if b == 124 {
         sawPipe = true
         let rawEmpty = (cellStart == i)
-        let text = rawEmpty ? "" : stringTrim(String(decoding: bytes[cellStart..<i], as: UTF8.self))
+        let text = rawEmpty ? "" : stringTrim(unescapeClientTablePipes(bytes[cellStart..<i]))
         cells.append(ClientTableCellData(text: text, rawEmpty: rawEmpty, colspan: 1, rowspan: 1))
         cellStart = i + 1
       }
       i += 1
     }
-    guard sawPipe else { return nil }
+    if requirePipe && !sawPipe { return nil }
     let rawEmpty = (cellStart == end)
-    let text = rawEmpty ? "" : stringTrim(String(decoding: bytes[cellStart..<end], as: UTF8.self))
+    let text = rawEmpty ? "" : stringTrim(unescapeClientTablePipes(bytes[cellStart..<end]))
     cells.append(ClientTableCellData(text: text, rawEmpty: rawEmpty, colspan: 1, rowspan: 1))
     return cells
   }
@@ -5401,7 +5421,48 @@ extension MarkdownRenderer {
 
       var pieces: [ClientInlinePiece] = []
       var delims: [ClientDelimNode] = []
-      var bracketStack: [ClientBracketEntry] = []
+      // Bounded ring stack retaining the most recent `maxClientBracketDepth` openers
+      // (retiring the oldest on overflow so every closing `]` matches its true opener).
+      var bracketRing: [ClientBracketEntry] = []
+      var bracketHead = 0
+      var bracketCount = 0
+
+      func pushBracket(_ entry: ClientBracketEntry) {
+        if bracketCount < maxClientBracketDepth {
+          let slot = (bracketHead + bracketCount) % maxClientBracketDepth
+          if slot < bracketRing.count {
+            bracketRing[slot] = entry
+          } else {
+            bracketRing.append(entry)
+          }
+          bracketCount += 1
+        } else {
+          bracketRing[bracketHead] = entry
+          bracketHead = (bracketHead + 1) % maxClientBracketDepth
+        }
+      }
+
+      func popBracket() -> ClientBracketEntry? {
+        guard bracketCount > 0 else { return nil }
+        bracketCount -= 1
+        let slot = (bracketHead + bracketCount) % maxClientBracketDepth
+        return bracketRing[slot]
+      }
+
+      func deactivateOuterLinkBrackets() {
+        var offset = bracketCount - 1
+        while offset >= 0 {
+          let slot = (bracketHead + offset) % maxClientBracketDepth
+          switch bracketRing[slot].kind {
+          case .link, .video:
+            if !bracketRing[slot].active { return }
+            bracketRing[slot].active = false
+          case .image:
+            break
+          }
+          offset -= 1
+        }
+      }
 
       func resolveEmphasis(from startIdx: Int) {
         guard startIdx < delims.count else { return }
@@ -5672,53 +5733,46 @@ extension MarkdownRenderer {
           continue
         }
         if byte == 33 /* '!' */, i + 1 < bytes.count, bytes[i + 1] == 91 /* '[' */ {
-          if bracketStack.count < maxClientBracketDepth {
-            bracketStack.append(
-              ClientBracketEntry(
-                kind: .image,
-                pieceIndex: pieces.count,
-                delimIndex: delims.count,
-                active: true
-              )
+          pushBracket(
+            ClientBracketEntry(
+              kind: .image,
+              pieceIndex: pieces.count,
+              delimIndex: delims.count,
+              active: true
             )
-          }
+          )
           pieces.append(.text(i, i + 2))
           i += 2
           continue
         }
         if byte == 64 /* '@' */, i + 1 < bytes.count, bytes[i + 1] == 91 /* '[' */ {
-          if bracketStack.count < maxClientBracketDepth {
-            bracketStack.append(
-              ClientBracketEntry(
-                kind: .video,
-                pieceIndex: pieces.count,
-                delimIndex: delims.count,
-                active: true
-              )
+          pushBracket(
+            ClientBracketEntry(
+              kind: .video,
+              pieceIndex: pieces.count,
+              delimIndex: delims.count,
+              active: true
             )
-          }
+          )
           pieces.append(.text(i, i + 2))
           i += 2
           continue
         }
         if byte == 91 /* '[' */ {
-          if bracketStack.count < maxClientBracketDepth {
-            bracketStack.append(
-              ClientBracketEntry(
-                kind: .link,
-                pieceIndex: pieces.count,
-                delimIndex: delims.count,
-                active: true
-              )
+          pushBracket(
+            ClientBracketEntry(
+              kind: .link,
+              pieceIndex: pieces.count,
+              delimIndex: delims.count,
+              active: true
             )
-          }
+          )
           pieces.append(.text(i, i + 1))
           i += 1
           continue
         }
         if byte == 93 /* ']' */ {
-          if !bracketStack.isEmpty {
-            let opener = bracketStack.removeLast()
+          if let opener = popBracket() {
             if opener.active && !noCloseParen && i + 1 < bytes.count && bytes[i + 1] == 40 /* '(' */ {
               switch parseClientInlineLink(
                 in: bytes, afterOpenParen: i + 2, parenScanBudget: &parenScanBudget)
@@ -5759,17 +5813,7 @@ extension MarkdownRenderer {
                   }
                   pieces.append(.link(html: linkHTML, plainText: plainLabel))
                   // CommonMark §6.3: links may not contain other links; deactivate outer link/video openers.
-                  var bIdx = bracketStack.count - 1
-                  while bIdx >= 0 {
-                    switch bracketStack[bIdx].kind {
-                    case .link, .video:
-                      if !bracketStack[bIdx].active { bIdx = -1; break }
-                      bracketStack[bIdx].active = false
-                    case .image:
-                      break
-                    }
-                    bIdx -= 1
-                  }
+                  deactivateOuterLinkBrackets()
                 case .image:
                   let plainAlt = extractPlainText(from: opener.pieceIndex + 1, to: pieces.count)
                   pieces.removeSubrange(opener.pieceIndex...)
@@ -5790,17 +5834,7 @@ extension MarkdownRenderer {
                     }
                   }
                   pieces.append(.video(src: decodedDestination, caption: plainCaption, title: parsedTitle))
-                  var vIdx = bracketStack.count - 1
-                  while vIdx >= 0 {
-                    switch bracketStack[vIdx].kind {
-                    case .link, .video:
-                      if !bracketStack[vIdx].active { vIdx = -1; break }
-                      bracketStack[vIdx].active = false
-                    case .image:
-                      break
-                    }
-                    vIdx -= 1
-                  }
+                  deactivateOuterLinkBrackets()
                 }
                 i = closeParenIndex + 1
                 continue
